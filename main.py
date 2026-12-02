@@ -408,6 +408,7 @@ async def _send_to_subscriber(chat_id, message, signature, photo_path=None, capt
     if delivery.get("signature") != signature:
         delivery = {"signature": signature, "text_sent": False, "photo_sent": not has_photo}
 
+    text_sent_now = False
     if not delivery.get("text_sent"):
         try:
             await asyncio.to_thread(telegram_send, chat_id, message)
@@ -416,7 +417,8 @@ async def _send_to_subscriber(chat_id, message, signature, photo_path=None, capt
             if _is_unreachable_chat_error(e):
                 remove_subscriber(chat_id)
                 logging.info("Видалив недоступний чат зі списку підписників.")
-            return False
+            return "failed"
+        text_sent_now = True
         delivery["text_sent"] = True
         state = load_subscriber_state()
         state["deliveries"][delivery_key] = delivery
@@ -431,7 +433,7 @@ async def _send_to_subscriber(chat_id, message, signature, photo_path=None, capt
             save_subscriber_state(state)
         except Exception as e:
             logging.warning("Фото не надіслано одному підписнику (%s).", type(e).__name__)
-    return True
+    return "sent" if text_sent_now else "already_sent"
 
 
 async def broadcast_to_subscribers(message, signature, photo_path=None, caption=""):
@@ -440,11 +442,24 @@ async def broadcast_to_subscribers(message, signature, photo_path=None, caption=
         logging.info("Немає підписників. Щоб отримувати графік, відкрийте бота й надішліть /start.")
         return
 
-    logging.info("Надсилаю сповіщення підписникам: %s", len(subscribers))
+    logging.info("Перевіряю сповіщення для підписників: %s", len(subscribers))
+    sent = skipped = failed = 0
     for chat_id in subscribers:
-        await _send_to_subscriber(chat_id, message, signature, photo_path, caption)
+        result = await _send_to_subscriber(chat_id, message, signature, photo_path, caption)
+        if result == "sent":
+            sent += 1
+        elif result == "already_sent":
+            skipped += 1
+        else:
+            failed += 1
         # Telegram limits bulk sending; a small pause also avoids bursty requests.
         await asyncio.sleep(0.05)
+    logging.info(
+        "Telegram: прийнято повідомлень %s; пропущено повторів %s; помилок %s.",
+        sent,
+        skipped,
+        failed,
+    )
 
 
 async def send_due_reminders(events, now=None):
@@ -492,6 +507,7 @@ async def send_due_reminders(events, now=None):
 async def _reply_to_user(chat_id, message):
     try:
         await asyncio.to_thread(telegram_send, chat_id, message)
+        logging.info("Telegram підтвердив приватну відповідь.")
     except Exception as e:
         logging.warning("Не вдалося відповісти в Telegram (%s).", type(e).__name__)
 
@@ -511,7 +527,14 @@ async def handle_telegram_update(update):
     if chat_id is None:
         return
 
-    if command == "/start":
+    logging.info("Отримано команду %s у приватному чаті.", command)
+
+    if command == "/test":
+        await _reply_to_user(
+            chat_id,
+            "✅ Тест успішний: бот може надсилати повідомлення в цей приватний чат.",
+        )
+    elif command == "/start":
         added = add_subscriber(chat_id)
         answer = (
             "Готово! Ви підписалися на сповіщення про графік відключень.\n"
@@ -528,7 +551,7 @@ async def handle_telegram_update(update):
         await _reply_to_user(
             chat_id,
             "Сповіщення надсилаються підписникам бота.\n"
-            "/start — підписатися\n/stop — відписатися",
+            "/start — підписатися\n/stop — відписатися\n/test — перевірити зв’язок",
         )
 
 
