@@ -1,4 +1,7 @@
 import asyncio
+import base64
+import hashlib
+import hmac
 import html
 import json
 import logging
@@ -12,6 +15,7 @@ from zoneinfo import ZoneInfo
 import requests
 from camoufox import AsyncCamoufox
 from camoufox_captcha import solve_captcha
+from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -23,6 +27,7 @@ STREET_NAME = "Молодіжна"
 TZ = ZoneInfo("Europe/Kyiv")
 
 STATE_FILE = Path("state.json")
+SUBSCRIBERS_FILE = Path("subscribers.enc")
 SHOT_GRIDS_FILE = Path("schedule_grids.png")
 
 PROXY_URL = os.getenv("PROXY_URL", "").strip() or None
@@ -94,6 +99,117 @@ def save_state(state):
         json.dumps(state, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+def _new_subscriber_state():
+    # Keep the old CHAT_ID as the first subscriber on the first run only.
+    subscribers = []
+    if CHAT_ID:
+        try:
+            subscribers.append(int(CHAT_ID))
+        except ValueError:
+            logging.warning("CHAT_ID має бути числом; пропускаю початкового підписника.")
+    last_signature = load_state().get("last_signature", "")
+    deliveries = {}
+    if last_signature:
+        for chat_id in subscribers:
+            deliveries[str(chat_id)] = {
+                "signature": last_signature,
+                "text_sent": True,
+                "photo_sent": True,
+            }
+    return {
+        "subscribers": subscribers,
+        "last_update_id": 0,
+        "deliveries": deliveries,
+    }
+
+
+def _subscriber_fernet():
+    if not BOT_TOKEN:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is required to encrypt subscriber state.")
+    key_material = hmac.new(
+        BOT_TOKEN.encode("utf-8"),
+        b"Raccoon-D/sokil-light-bot/subscribers/v1",
+        hashlib.sha256,
+    ).digest()
+    return Fernet(base64.urlsafe_b64encode(key_material))
+
+
+def load_subscriber_state():
+    fernet = _subscriber_fernet()
+    try:
+        encrypted_data = SUBSCRIBERS_FILE.read_bytes()
+    except FileNotFoundError:
+        return _new_subscriber_state()
+
+    try:
+        decrypted_data = fernet.decrypt(encrypted_data).decode("utf-8")
+        data = json.loads(decrypted_data)
+        if not isinstance(data, dict):
+            raise ValueError("subscriber state must be a JSON object")
+        subscribers = data.get("subscribers", [])
+        if not isinstance(subscribers, list):
+            subscribers = []
+        valid_ids = []
+        for chat_id in subscribers:
+            try:
+                valid_ids.append(int(chat_id))
+            except (TypeError, ValueError):
+                continue
+        data["subscribers"] = sorted(set(valid_ids))
+        try:
+            data["last_update_id"] = int(data.get("last_update_id", 0))
+        except (TypeError, ValueError):
+            data["last_update_id"] = 0
+        if not isinstance(data.get("deliveries"), dict):
+            data["deliveries"] = {}
+        return data
+    except InvalidToken as e:
+        raise RuntimeError("Could not decrypt subscribers.enc; check SUBSCRIBERS_ENCRYPTION_KEY.") from e
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as e:
+        raise RuntimeError("subscribers.enc is damaged; refusing to overwrite it.") from e
+
+
+def save_subscriber_state(data):
+    fernet = _subscriber_fernet()
+    temp_file = SUBSCRIBERS_FILE.with_suffix(".tmp")
+    plaintext = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    temp_file.write_bytes(fernet.encrypt(plaintext))
+    temp_file.replace(SUBSCRIBERS_FILE)
+
+
+def ensure_subscriber_state():
+    if not SUBSCRIBERS_FILE.exists():
+        save_subscriber_state(_new_subscriber_state())
+
+
+def add_subscriber(chat_id):
+    data = load_subscriber_state()
+    chat_id = int(chat_id)
+    if chat_id in data["subscribers"]:
+        return False
+    data["subscribers"].append(chat_id)
+    data["subscribers"] = sorted(set(data["subscribers"]))
+    save_subscriber_state(data)
+    return True
+
+
+def remove_subscriber(chat_id):
+    data = load_subscriber_state()
+    chat_id = int(chat_id)
+    if chat_id not in data["subscribers"]:
+        return False
+    data["subscribers"].remove(chat_id)
+    data.setdefault("deliveries", {}).pop(str(chat_id), None)
+    save_subscriber_state(data)
+    return True
+
+
+def set_last_update_id(update_id):
+    data = load_subscriber_state()
+    data["last_update_id"] = int(update_id)
+    save_subscriber_state(data)
 
 
 def parse_date(text):
@@ -212,35 +328,184 @@ def format_uk_date(d):
     return f"{d.day} {month_name} {d.year}"
 
 
-def telegram_send(message):
+def telegram_send(chat_id, message):
     safe_msg = html.unescape(message)[:4000]
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     r = requests.post(
         url,
-        json={"chat_id": CHAT_ID, "text": safe_msg, "disable_web_page_preview": True},
+        json={"chat_id": chat_id, "text": safe_msg, "disable_web_page_preview": True},
         timeout=20,
     )
-    logging.info("sendMessage status=%s body=%s", r.status_code, r.text[:300])
     r.raise_for_status()
     payload = r.json()
     if not payload.get("ok"):
-        raise RuntimeError(f"Telegram API error: {payload}")
+        raise RuntimeError("Telegram sendMessage failed")
 
 
-def telegram_send_photo(photo_path, caption=""):
+def telegram_send_photo(chat_id, photo_path, caption=""):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
     with open(photo_path, "rb") as f:
         r = requests.post(
             url,
-            data={"chat_id": CHAT_ID, "caption": caption[:1000]},
+            data={"chat_id": chat_id, "caption": caption[:1000]},
             files={"photo": f},
             timeout=30,
         )
-    logging.info("sendPhoto (%s) status=%s body=%s", photo_path.name, r.status_code, r.text[:300])
     r.raise_for_status()
     payload = r.json()
     if not payload.get("ok"):
-        raise RuntimeError(f"Telegram API error: {payload}")
+        raise RuntimeError("Telegram sendPhoto failed")
+
+
+def telegram_get_updates(offset, timeout=25):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
+    r = requests.get(
+        url,
+        params={
+            "offset": offset,
+            "timeout": timeout,
+            "allowed_updates": json.dumps(["message"]),
+        },
+        timeout=timeout + 10,
+    )
+    r.raise_for_status()
+    payload = r.json()
+    if not payload.get("ok"):
+        raise RuntimeError("Telegram getUpdates failed")
+    return payload.get("result", [])
+
+
+def _is_unreachable_chat_error(error):
+    response = getattr(error, "response", None)
+    if response is None:
+        return False
+    try:
+        description = response.json().get("description", "").lower()
+    except (ValueError, AttributeError):
+        return False
+    return any(
+        phrase in description
+        for phrase in (
+            "bot was blocked by the user",
+            "user is deactivated",
+            "chat not found",
+            "bot can't initiate conversation",
+        )
+    )
+
+
+async def _send_to_subscriber(chat_id, message, signature, photo_path=None, caption=""):
+    has_photo = photo_path is not None and photo_path.exists()
+    state = load_subscriber_state()
+    delivery_key = str(chat_id)
+    delivery = state["deliveries"].get(delivery_key, {})
+    if delivery.get("signature") != signature:
+        delivery = {"signature": signature, "text_sent": False, "photo_sent": not has_photo}
+
+    if not delivery.get("text_sent"):
+        try:
+            await asyncio.to_thread(telegram_send, chat_id, message)
+        except Exception as e:
+            logging.warning("Повідомлення не надіслано одному підписнику (%s).", type(e).__name__)
+            if _is_unreachable_chat_error(e):
+                remove_subscriber(chat_id)
+                logging.info("Видалив недоступний чат зі списку підписників.")
+            return False
+        delivery["text_sent"] = True
+        state = load_subscriber_state()
+        state["deliveries"][delivery_key] = delivery
+        save_subscriber_state(state)
+
+    if has_photo and not delivery.get("photo_sent"):
+        try:
+            await asyncio.to_thread(telegram_send_photo, chat_id, photo_path, caption)
+            delivery["photo_sent"] = True
+            state = load_subscriber_state()
+            state["deliveries"][delivery_key] = delivery
+            save_subscriber_state(state)
+        except Exception as e:
+            logging.warning("Фото не надіслано одному підписнику (%s).", type(e).__name__)
+    return True
+
+
+async def broadcast_to_subscribers(message, signature, photo_path=None, caption=""):
+    subscribers = load_subscriber_state()["subscribers"]
+    if not subscribers:
+        logging.info("Немає підписників. Щоб отримувати графік, відкрийте бота й надішліть /start.")
+        return
+
+    logging.info("Надсилаю сповіщення підписникам: %s", len(subscribers))
+    for chat_id in subscribers:
+        await _send_to_subscriber(chat_id, message, signature, photo_path, caption)
+        # Telegram limits bulk sending; a small pause also avoids bursty requests.
+        await asyncio.sleep(0.05)
+
+
+async def _reply_to_user(chat_id, message):
+    try:
+        await asyncio.to_thread(telegram_send, chat_id, message)
+    except Exception as e:
+        logging.warning("Не вдалося відповісти в Telegram (%s).", type(e).__name__)
+
+
+async def handle_telegram_update(update):
+    message = update.get("message") or {}
+    chat = message.get("chat") or {}
+    if chat.get("type") != "private":
+        return
+
+    text = (message.get("text") or "").strip()
+    if not text.startswith("/"):
+        return
+
+    command = text.split()[0].split("@")[0].lower()
+    chat_id = chat.get("id")
+    if chat_id is None:
+        return
+
+    if command == "/start":
+        added = add_subscriber(chat_id)
+        answer = (
+            "Готово! Ви підписалися на сповіщення про графік відключень.\n"
+            "Щоб відписатися, надішліть /stop."
+        ) if added else (
+            "Ви вже підписані на сповіщення.\nЩоб відписатися, надішліть /stop."
+        )
+        await _reply_to_user(chat_id, answer)
+    elif command in {"/stop", "/unsubscribe"}:
+        removed = remove_subscriber(chat_id)
+        answer = "Підписку вимкнено." if removed else "Ви не були підписані. Надішліть /start, щоб підписатися."
+        await _reply_to_user(chat_id, answer)
+    elif command in {"/help", "/subscribe"}:
+        await _reply_to_user(
+            chat_id,
+            "Сповіщення надсилаються підписникам бота.\n"
+            "/start — підписатися\n/stop — відписатися",
+        )
+
+
+async def process_telegram_updates_once(timeout=25):
+    state = load_subscriber_state()
+    offset = state["last_update_id"] + 1
+    updates = await asyncio.to_thread(telegram_get_updates, offset, timeout)
+    for update in updates:
+        try:
+            await handle_telegram_update(update)
+        except Exception:
+            logging.exception("Помилка обробки команди Telegram.")
+        update_id = update.get("update_id")
+        if update_id is not None:
+            set_last_update_id(update_id)
+
+
+async def telegram_updates_loop():
+    while True:
+        try:
+            await process_telegram_updates_once(timeout=25)
+        except Exception as e:
+            # Do not log exception text: HTTP errors can include the bot token URL.
+            logging.warning("Не вдалося отримати оновлення Telegram (%s).", type(e).__name__)
+            await asyncio.sleep(5)
 
 
 async def close_accessibility_modal(page):
@@ -628,32 +893,22 @@ async def check_once():
     signature = f"{schedule_date.isoformat()}|{QUEUE}|{intervals_sig}|{houses_sig}"
 
     state = load_state()
-    if state.get("last_signature") == signature:
-        logging.info("Змін у графіку немає — повідомлення не надсилаю.")
-        return
-
     msg = format_styled_message(schedule_date, events, houses)
-    telegram_send(msg)
+    if state.get("last_signature") == signature:
+        logging.info("Розклад той самий; перевіряю лише нових підписників і невдалі надсилання.")
 
-    if grids_shot.exists():
-        try:
-            telegram_send_photo(
-                grids_shot,
-                f"Графік ГПВ | {format_uk_date(schedule_date)}",
-            )
-        except Exception as e:
-            logging.error("Помилка відправки 1-го скріншота: %s", e)
+    await broadcast_to_subscribers(
+        msg,
+        signature,
+        grids_shot,
+        f"Графік ГПВ | {format_uk_date(schedule_date)}",
+    )
 
     state["last_signature"] = signature
     save_state(state)
 
 
-async def main():
-    if not BOT_TOKEN or not CHAT_ID:
-        raise SystemExit("Заповни TELEGRAM_BOT_TOKEN і TELEGRAM_CHAT_ID.")
-    if RUN_ONCE:
-        await check_once()
-        return
+async def schedule_check_loop():
     while True:
         try:
             await check_once()
@@ -662,5 +917,23 @@ async def main():
         await asyncio.sleep(CHECK_EVERY_SECONDS)
 
 
+async def main():
+    if not BOT_TOKEN:
+        raise SystemExit("Заповни TELEGRAM_BOT_TOKEN.")
+    if CHECK_EVERY_SECONDS <= 0:
+        raise SystemExit("CHECK_EVERY_SECONDS має бути більшим за нуль.")
+    _subscriber_fernet()
+    ensure_subscriber_state()
+    if RUN_ONCE:
+        try:
+            await process_telegram_updates_once(timeout=0)
+        except Exception as e:
+            logging.warning("Не вдалося прочитати підписки (%s).", type(e).__name__)
+        await check_once()
+        return
+    await asyncio.gather(schedule_check_loop(), telegram_updates_loop())
+
+
 if __name__ == "__main__":
     asyncio.run(main())
+
