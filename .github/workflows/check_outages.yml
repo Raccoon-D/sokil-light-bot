@@ -1,8 +1,13 @@
 name: Energy Bot
+
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: "*/15 * * * *"
   workflow_dispatch: {}
+
+concurrency:
+  group: energy-bot
+  cancel-in-progress: false
 
 jobs:
   run-bot:
@@ -13,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install system dependencies
         run: |
@@ -40,13 +45,16 @@ jobs:
       - name: Save state if updated
         if: always()
         run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if [ -f state.json ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add state.json
-            if ! git diff --staged --quiet; then
-              git commit -m "Update notified outage state [skip ci]"
-              git push
-            fi
           fi
-          
+          if [ -f subscribers.enc ]; then
+            git add subscribers.enc
+          fi
+          if ! git diff --staged --quiet; then
+            git commit -m "Update bot state [skip ci]"
+            git push
+          fi
+
