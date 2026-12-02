@@ -83,6 +83,19 @@ class SubscriberTests(unittest.TestCase):
             self.assertNotIn(777888999, BOT.load_subscriber_state()["subscribers"])
             self.assertIn("вимкнено", send.call_args.args[1])
 
+    def test_test_command_replies_to_private_chat(self):
+        BOT.ensure_subscriber_state()
+        with patch.object(BOT, "telegram_send") as send:
+            asyncio.run(
+                BOT.handle_telegram_update(
+                    {"message": {"chat": {"id": 777888999, "type": "private"}, "text": "/test"}}
+                )
+            )
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], 777888999)
+        self.assertIn("Тест успішний", send.call_args.args[1])
+        self.assertNotIn(777888999, BOT.load_subscriber_state()["subscribers"])
+
     def test_group_start_does_not_add_subscriber(self):
         BOT.ensure_subscriber_state()
         asyncio.run(
