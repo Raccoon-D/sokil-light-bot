@@ -109,10 +109,19 @@ class SubscriberTests(unittest.TestCase):
         day = date(2026, 12, 3)
         start = datetime(2026, 12, 3, 10, 0, tzinfo=BOT.TZ)
         end = datetime(2026, 12, 3, 12, 0, tzinfo=BOT.TZ)
-        message = BOT.format_styled_message(day, [(start, end)], ["1", "2"], "02.12.2026 21:00")
-        self.assertIn("⚡️ ВІДКЛЮЧЕННЯ СВІТЛА", message)
+        message = BOT.format_styled_message(
+            day, [(start, end)], ["1", "2"], "02.12.2026 21:00", today=date(2026, 12, 2)
+        )
+        self.assertIn("📅 ГРАФІК НА ЗАВТРА ВЖЕ ОПУБЛІКОВАНО", message)
         self.assertIn("10:00–12:00", message)
         self.assertIn("Джерело оновлено: 02.12.2026 21:00", message)
+
+    def test_schedule_date_is_read_from_source_heading(self):
+        text = "ГПВ на 03.12.2026\nФільтр: Сокіл | Молодіжна | 4.1"
+        self.assertEqual(
+            BOT.extract_schedule_date(text, date(2026, 12, 2)),
+            date(2026, 12, 3),
+        )
 
     def test_reminder_is_sent_once_inside_reminder_window(self):
         BOT.ensure_subscriber_state()
