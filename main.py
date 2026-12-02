@@ -873,12 +873,13 @@ async def fetch_site_data():
 
         await page.wait_for_timeout(2000)
         await close_accessibility_modal(page)
-        preferred_schedule_date = today + timedelta(days=1)
+        preferred_schedule_date = today
+        fallback_schedule_date = today + timedelta(days=1)
         selected_schedule_date = None
         for frame in page.frames:
             try:
                 filled, selected_date = await fill_address_in_frame(
-                    frame, page, preferred_schedule_date, today
+                    frame, page, preferred_schedule_date, fallback_schedule_date
                 )
                 if filled:
                     selected_schedule_date = selected_date
