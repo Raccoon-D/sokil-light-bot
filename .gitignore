@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.py[cod]
+schedule_grids.png
+subscribers.json
+subscribers.tmp
+
