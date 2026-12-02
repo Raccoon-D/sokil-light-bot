@@ -35,6 +35,8 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 RUN_ONCE = os.getenv("RUN_ONCE", "0").strip().lower() in {"1", "true", "yes"}
 CHECK_EVERY_SECONDS = int(os.getenv("CHECK_EVERY_SECONDS", "300"))
+REMINDER_MINUTES = 30
+REMINDER_GRACE_SECONDS = int(os.getenv("REMINDER_GRACE_SECONDS", "900"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -122,6 +124,7 @@ def _new_subscriber_state():
         "subscribers": subscribers,
         "last_update_id": 0,
         "deliveries": deliveries,
+        "reminders_sent": {},
     }
 
 
@@ -164,6 +167,8 @@ def load_subscriber_state():
             data["last_update_id"] = 0
         if not isinstance(data.get("deliveries"), dict):
             data["deliveries"] = {}
+        if not isinstance(data.get("reminders_sent"), dict):
+            data["reminders_sent"] = {}
         return data
     except InvalidToken as e:
         raise RuntimeError("Could not decrypt subscribers.enc; check TELEGRAM_BOT_TOKEN.") from e
@@ -202,6 +207,7 @@ def remove_subscriber(chat_id):
         return False
     data["subscribers"].remove(chat_id)
     data.setdefault("deliveries", {}).pop(str(chat_id), None)
+    data.setdefault("reminders_sent", {}).pop(str(chat_id), None)
     save_subscriber_state(data)
     return True
 
@@ -439,6 +445,48 @@ async def broadcast_to_subscribers(message, signature, photo_path=None, caption=
         await _send_to_subscriber(chat_id, message, signature, photo_path, caption)
         # Telegram limits bulk sending; a small pause also avoids bursty requests.
         await asyncio.sleep(0.05)
+
+
+async def send_due_reminders(events, now=None):
+    now = now or datetime.now(TZ)
+    subscribers = load_subscriber_state()["subscribers"]
+    reminder_limit = timedelta(minutes=REMINDER_MINUTES, seconds=REMINDER_GRACE_SECONDS)
+
+    for start, end in events:
+        until_start = start - now
+        if until_start <= timedelta(0) or until_start > reminder_limit:
+            continue
+
+        reminder_key = f"{start.isoformat()}|{end.isoformat()}"
+        message = (
+            f"⏰ НАГАДУВАННЯ · {format_uk_date(start.date())}\n"
+            f"За графіком відключення має початися о {start:%H:%M}.\n"
+            f"📍 {TOWN_NAME} · {STREET_NAME} · черга {QUEUE}\n"
+            f"Початок може зміститися; перевір актуальний графік."
+        )
+
+        for chat_id in subscribers:
+            delivery_key = str(chat_id)
+            state = load_subscriber_state()
+            sent = state["reminders_sent"].get(delivery_key, [])
+            if reminder_key in sent:
+                continue
+
+            try:
+                await asyncio.to_thread(telegram_send, chat_id, message)
+            except Exception as e:
+                logging.warning("Нагадування не надіслано одному підписнику (%s).", type(e).__name__)
+                if _is_unreachable_chat_error(e):
+                    remove_subscriber(chat_id)
+                continue
+
+            state = load_subscriber_state()
+            sent = state["reminders_sent"].setdefault(delivery_key, [])
+            if reminder_key not in sent:
+                sent.append(reminder_key)
+            state["reminders_sent"][delivery_key] = sent[-200:]
+            save_subscriber_state(state)
+            await asyncio.sleep(0.05)
 
 
 async def _reply_to_user(chat_id, message):
@@ -839,34 +887,43 @@ def _format_house_token(h):
     return h
 
 
-def format_styled_message(schedule_date, events, houses):
-    times_block = "\n".join(f"🕗 {s:%H:%M} — {e:%H:%M}" for s, e in events)
+def format_styled_message(schedule_date, events, houses, source_updated_at="не вказано"):
+    times_block = "\n".join(f"• {s:%H:%M}–{e:%H:%M}" for s, e in events)
     formatted_houses = [_format_house_token(h) for h in houses]
     house_rows = []
-    for idx in range(0, len(formatted_houses), 7):
-        chunk = formatted_houses[idx : idx + 7]
-        house_rows.append("│ " + " · ".join(chunk))
-    houses_block = "\n".join(house_rows) if house_rows else "│ —"
-    date_str = format_uk_date(schedule_date)
+    for idx in range(0, len(formatted_houses), 10):
+        house_rows.append("  " + " · ".join(formatted_houses[idx : idx + 10]))
+    houses_block = "\n".join(house_rows) if house_rows else "  Не вказані"
 
     return (
-        f'⚡ {TOWN_NAME.upper()} LIGHT\n'
-        f'"ЕНЕРГОСПОВІЩЕННЯ"\n\n'
-        f'╭───────────────\n'
-        f'│ 📍 {TOWN_NAME.upper()}\n'
-        f'│ {STREET_NAME} · Черга {QUEUE}\n'
-        f'╰───────────────\n\n'
-        f'🔴 ВІДКЛЮЧЕННЯ\n\n'
-        f'{times_block}\n\n'
-        f'╭───────────────\n'
-        f'│ 🏠 БУДИНКИ\n'
-        f'│\n'
-        f'{houses_block}\n'
-        f'╰───────────────\n\n'
-        f'📆 {date_str}\n'
-        f'━━━━━━━━━━━━━━━━\n'
-        f'💡 {TOWN_NAME.upper()} LIGHT BOT\n'
-        f'Світло. Час. Інформація.'
+        f"⚡️ ВІДКЛЮЧЕННЯ СВІТЛА\n"
+        f"📍 {TOWN_NAME} · вул. {STREET_NAME}\n"
+        f"🔌 Черга {QUEUE} · {format_uk_date(schedule_date)}\n\n"
+        f"🔴 Час відключень\n{times_block}\n\n"
+        f"🏠 Будинки\n{houses_block}\n\n"
+        f"🕓 Джерело оновлено: {source_updated_at}\n"
+        f"🔗 energy.volyn.ua"
+    )
+
+
+def format_cancellation_message(schedule_date, source_updated_at="не вказано"):
+    return (
+        f"✅ ГРАФІК ЗМІНИВСЯ\n"
+        f"📍 {TOWN_NAME} · вул. {STREET_NAME}\n"
+        f"🔌 Черга {QUEUE} · {format_uk_date(schedule_date)}\n\n"
+        f"У новому графіку заплановані відключення більше не зазначені.\n\n"
+        f"🕓 Джерело оновлено: {source_updated_at}\n"
+        f"🔗 energy.volyn.ua"
+    )
+
+
+def has_filtered_target_context(page_text):
+    low = page_text.lower()
+    return (
+        "фільтр:" in low
+        and TOWN_NAME.lower() in low
+        and STREET_NAME.lower() in low
+        and bool(QUEUE_RE.search(page_text))
     )
 
 
@@ -882,10 +939,31 @@ async def check_once():
 
     events = extract_events(text, schedule_date)
     houses = extract_houses(text)
+    source_updated_at = extract_update_stamp(text)
     logging.info("events_count=%s | houses_count=%s", len(events), len(houses))
 
     if not events:
-        logging.info("Відключень для %s, %s (черга %s) не знайдено — нічого не надсилаю.", TOWN_NAME, STREET_NAME, QUEUE)
+        if not has_filtered_target_context(text):
+            logging.warning("Не знайдено підтвердження фільтра адреси; повідомлення про скасування пропускаю.")
+            return
+
+        state = load_state()
+        empty_signature = f"{schedule_date.isoformat()}|{QUEUE}|none"
+        active_prefix = f"{schedule_date.isoformat()}|{QUEUE}|"
+        had_active_schedule = (
+            state.get("last_signature", "").startswith(active_prefix)
+            and state.get("last_signature") != empty_signature
+        )
+        if had_active_schedule:
+            await broadcast_to_subscribers(
+                format_cancellation_message(schedule_date, source_updated_at),
+                f"{empty_signature}|cancelled",
+            )
+            logging.info("Графік для цієї черги більше не має відключень; надіслав повідомлення про оновлення.")
+        else:
+            logging.info("Відключень у підтвердженому графіку немає.")
+        state["last_signature"] = empty_signature
+        save_state(state)
         return
 
     intervals_sig = ",".join(f"{s:%H:%M}-{e:%H:%M}" for s, e in events)
@@ -893,7 +971,7 @@ async def check_once():
     signature = f"{schedule_date.isoformat()}|{QUEUE}|{intervals_sig}|{houses_sig}"
 
     state = load_state()
-    msg = format_styled_message(schedule_date, events, houses)
+    msg = format_styled_message(schedule_date, events, houses, source_updated_at)
     if state.get("last_signature") == signature:
         logging.info("Розклад той самий; перевіряю лише нових підписників і невдалі надсилання.")
 
@@ -906,6 +984,7 @@ async def check_once():
 
     state["last_signature"] = signature
     save_state(state)
+    await send_due_reminders(events)
 
 
 async def schedule_check_loop():
