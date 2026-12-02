@@ -133,6 +133,43 @@ class SubscriberTests(unittest.TestCase):
         self.assertEqual(send.call_count, 1)
         self.assertIn("НАГАДУВАННЯ", send.call_args.args[1])
 
+    def test_removed_nearest_future_outage_is_detected_and_explained(self):
+        day = date(2026, 12, 3)
+        now = datetime(2026, 12, 3, 7, 0, tzinfo=BOT.TZ)
+        previous = f"{day.isoformat()}|{BOT.QUEUE}|08:00-09:30,20:00-21:00|1,2"
+        current = [
+            (
+                datetime(2026, 12, 3, 20, 0, tzinfo=BOT.TZ),
+                datetime(2026, 12, 3, 21, 0, tzinfo=BOT.TZ),
+            )
+        ]
+
+        removed = BOT.find_removed_nearest_event(previous, current, day, now=now)
+        self.assertEqual(
+            removed,
+            (
+                datetime(2026, 12, 3, 8, 0, tzinfo=BOT.TZ),
+                datetime(2026, 12, 3, 9, 30, tzinfo=BOT.TZ),
+            ),
+        )
+
+        unchanged = BOT.find_removed_nearest_event(previous, [
+            (
+                datetime(2026, 12, 3, 8, 0, tzinfo=BOT.TZ),
+                datetime(2026, 12, 3, 9, 30, tzinfo=BOT.TZ),
+            ),
+            *current,
+        ], day, now=now)
+        self.assertIsNone(unchanged)
+
+        message = BOT.format_styled_message(
+            day, current, [], "02.12.2026 21:00",
+            today=date(2026, 12, 2), removed_event=removed,
+        )
+        self.assertIn("НАЙБЛИЖЧЕ ВІДКЛЮЧЕННЯ СКАСОВАНО", message)
+        self.assertIn("Було заплановано: 08:00–09:30", message)
+        self.assertNotIn("🏠 Будинки", message)
+
     def test_cancelled_schedule_notifies_once_for_confirmed_filter(self):
         day = date(2026, 12, 3)
         BOT.save_state({"last_signature": f"{day.isoformat()}|{BOT.QUEUE}|10:00-12:00|1,2"})
