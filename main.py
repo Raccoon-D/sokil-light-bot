@@ -946,7 +946,7 @@ def find_removed_nearest_event(previous_signature, current_events, schedule_date
     return None if nearest_times in current_times else nearest
 
 
-def format_styled_message(schedule_date, events, houses, source_updated_at="не вказано", today=None):
+def format_styled_message(schedule_date, events, houses, source_updated_at="не вказано", today=None, removed_event=None):
     today = today or datetime.now(TZ).date()
     if schedule_date == today + timedelta(days=1):
         headline = "📅 ГРАФІК НА ЗАВТРА ВЖЕ ОПУБЛІКОВАНО"
