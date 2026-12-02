@@ -166,7 +166,7 @@ def load_subscriber_state():
             data["deliveries"] = {}
         return data
     except InvalidToken as e:
-        raise RuntimeError("Could not decrypt subscribers.enc; check SUBSCRIBERS_ENCRYPTION_KEY.") from e
+        raise RuntimeError("Could not decrypt subscribers.enc; check TELEGRAM_BOT_TOKEN.") from e
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as e:
         raise RuntimeError("subscribers.enc is damaged; refusing to overwrite it.") from e
 
