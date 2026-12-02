@@ -919,6 +919,33 @@ async def fetch_site_data():
     return full_text, grids_shot, schedule_date
 
 
+def find_removed_nearest_event(previous_signature, current_events, schedule_date, now=None):
+    if not previous_signature:
+        return None
+
+    parts = previous_signature.split("|")
+    if len(parts) < 3 or parts[0] != schedule_date.isoformat() or parts[1] != QUEUE:
+        return None
+
+    now = now or datetime.now(TZ)
+    previous_events = []
+    for match in TIME_RE.finditer(parts[2]):
+        sh, sm, eh, em = map(int, match.groups())
+        start = datetime.combine(schedule_date, time(sh, sm), TZ)
+        end = datetime.combine(schedule_date, time(eh, em), TZ)
+        if end <= start:
+            end += timedelta(days=1)
+        previous_events.append((start, end))
+
+    nearest = next((event for event in sorted(previous_events) if event[0] > now), None)
+    if nearest is None:
+        return None
+
+    current_times = {(start.strftime("%H:%M"), end.strftime("%H:%M")) for start, end in current_events}
+    nearest_times = (nearest[0].strftime("%H:%M"), nearest[1].strftime("%H:%M"))
+    return None if nearest_times in current_times else nearest
+
+
 def format_styled_message(schedule_date, events, houses, source_updated_at="не вказано", today=None):
     today = today or datetime.now(TZ).date()
     if schedule_date == today + timedelta(days=1):
@@ -929,9 +956,16 @@ def format_styled_message(schedule_date, events, houses, source_updated_at="не
         headline = "⚡️ ВІДКЛЮЧЕННЯ СВІТЛА"
 
     times_block = "\n".join(f"• {s:%H:%M}–{e:%H:%M}" for s, e in events)
+    change_notice = ""
+    if removed_event is not None:
+        removed_start, removed_end = removed_event
+        change_notice = (
+            f"✅ НАЙБЛИЖЧЕ ВІДКЛЮЧЕННЯ СКАСОВАНО\n"
+            f"Було заплановано: {removed_start:%H:%M}–{removed_end:%H:%M}\n\n"
+        )
 
     return (
-        f"{headline}\n"
+        f"{change_notice}{headline}\n"
         f"📍 {TOWN_NAME} · вул. {STREET_NAME}\n"
         f"🔌 Черга {QUEUE} · {format_uk_date(schedule_date)}\n\n"
         f"🔴 Час відключень\n{times_block}\n\n"
@@ -940,11 +974,16 @@ def format_styled_message(schedule_date, events, houses, source_updated_at="не
     )
 
 
-def format_cancellation_message(schedule_date, source_updated_at="не вказано"):
+def format_cancellation_message(schedule_date, source_updated_at="не вказано", removed_event=None):
+    removed_notice = ""
+    if removed_event is not None:
+        removed_start, removed_end = removed_event
+        removed_notice = f"Найближче відключення {removed_start:%H:%M}–{removed_end:%H:%M} скасовано.\n\n"
     return (
         f"✅ ГРАФІК ЗМІНИВСЯ\n"
         f"📍 {TOWN_NAME} · вул. {STREET_NAME}\n"
         f"🔌 Черга {QUEUE} · {format_uk_date(schedule_date)}\n\n"
+        f"{removed_notice}"
         f"У новому графіку заплановані відключення більше не зазначені.\n\n"
         f"🕓 Джерело оновлено: {source_updated_at}\n"
         f"🔗 energy.volyn.ua"
@@ -982,6 +1021,9 @@ async def check_once():
             return
 
         state = load_state()
+        removed_event = find_removed_nearest_event(
+            state.get("last_signature", ""), [], schedule_date
+        )
         empty_signature = f"{schedule_date.isoformat()}|{QUEUE}|none"
         active_prefix = f"{schedule_date.isoformat()}|{QUEUE}|"
         had_active_schedule = (
@@ -990,7 +1032,7 @@ async def check_once():
         )
         if had_active_schedule:
             await broadcast_to_subscribers(
-                format_cancellation_message(schedule_date, source_updated_at),
+                format_cancellation_message(schedule_date, source_updated_at, removed_event),
                 f"{empty_signature}|cancelled",
             )
             logging.info("Графік для цієї черги більше не має відключень; надіслав повідомлення про оновлення.")
@@ -1005,7 +1047,18 @@ async def check_once():
     signature = f"{schedule_date.isoformat()}|{QUEUE}|{intervals_sig}|{houses_sig}"
 
     state = load_state()
-    msg = format_styled_message(schedule_date, events, houses, source_updated_at)
+    removed_event = find_removed_nearest_event(
+        state.get("last_signature", ""), events, schedule_date
+    )
+    if removed_event is not None:
+        logging.info(
+            "Найближче майбутнє відключення скасовано: %s–%s",
+            removed_event[0].strftime("%H:%M"),
+            removed_event[1].strftime("%H:%M"),
+        )
+    msg = format_styled_message(
+        schedule_date, events, houses, source_updated_at, removed_event=removed_event
+    )
     if state.get("last_signature") == signature:
         logging.info("Розклад той самий; перевіряю лише нових підписників і невдалі надсилання.")
 
