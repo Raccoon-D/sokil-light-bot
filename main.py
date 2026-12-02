@@ -919,12 +919,6 @@ async def fetch_site_data():
     return full_text, grids_shot, schedule_date
 
 
-def _format_house_token(h):
-    if h == "8":
-        return "❗ 8 ❗"
-    return h
-
-
 def format_styled_message(schedule_date, events, houses, source_updated_at="не вказано", today=None):
     today = today or datetime.now(TZ).date()
     if schedule_date == today + timedelta(days=1):
@@ -935,18 +929,12 @@ def format_styled_message(schedule_date, events, houses, source_updated_at="не
         headline = "⚡️ ВІДКЛЮЧЕННЯ СВІТЛА"
 
     times_block = "\n".join(f"• {s:%H:%M}–{e:%H:%M}" for s, e in events)
-    formatted_houses = [_format_house_token(h) for h in houses]
-    house_rows = []
-    for idx in range(0, len(formatted_houses), 10):
-        house_rows.append("  " + " · ".join(formatted_houses[idx : idx + 10]))
-    houses_block = "\n".join(house_rows) if house_rows else "  Не вказані"
 
     return (
         f"{headline}\n"
         f"📍 {TOWN_NAME} · вул. {STREET_NAME}\n"
         f"🔌 Черга {QUEUE} · {format_uk_date(schedule_date)}\n\n"
         f"🔴 Час відключень\n{times_block}\n\n"
-        f"🏠 Будинки\n{houses_block}\n\n"
         f"🕓 Джерело оновлено: {source_updated_at}\n"
         f"🔗 energy.volyn.ua"
     )
