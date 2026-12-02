@@ -4,8 +4,9 @@ import sys
 import tempfile
 import types
 import unittest
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +37,7 @@ class SubscriberTests(unittest.TestCase):
         BOT.SUBSCRIBERS_FILE = root / "subscribers.enc"
         BOT.BOT_TOKEN = "123456789:fake-test-token"
         BOT.CHAT_ID = "111222333"
+        BOT.REMINDER_GRACE_SECONDS = 900
 
     def tearDown(self):
         self.temp_dir.cleanup()
@@ -89,6 +91,45 @@ class SubscriberTests(unittest.TestCase):
             )
         )
         self.assertNotIn(-123456, BOT.load_subscriber_state()["subscribers"])
+
+    def test_modern_message_includes_source_update_time(self):
+        day = date(2026, 12, 3)
+        start = datetime(2026, 12, 3, 10, 0, tzinfo=BOT.TZ)
+        end = datetime(2026, 12, 3, 12, 0, tzinfo=BOT.TZ)
+        message = BOT.format_styled_message(day, [(start, end)], ["1", "2"], "02.12.2026 21:00")
+        self.assertIn("⚡️ ВІДКЛЮЧЕННЯ СВІТЛА", message)
+        self.assertIn("10:00–12:00", message)
+        self.assertIn("Джерело оновлено: 02.12.2026 21:00", message)
+
+    def test_reminder_is_sent_once_inside_reminder_window(self):
+        BOT.ensure_subscriber_state()
+        now = datetime.now(BOT.TZ)
+        event = (now + timedelta(minutes=20), now + timedelta(minutes=40))
+        with patch.object(BOT, "telegram_send") as send:
+            asyncio.run(BOT.send_due_reminders([event], now=now))
+            asyncio.run(BOT.send_due_reminders([event], now=now))
+        self.assertEqual(send.call_count, 1)
+        self.assertIn("НАГАДУВАННЯ", send.call_args.args[1])
+
+    def test_cancelled_schedule_notifies_once_for_confirmed_filter(self):
+        day = date(2026, 12, 3)
+        BOT.save_state({"last_signature": f"{day.isoformat()}|{BOT.QUEUE}|10:00-12:00|1,2"})
+        page_text = (
+            "Фільтр: Сокіл | Молодіжна | 4.1\n"
+            "ГПВ на 03.12.2026\n"
+            "Оновлено: 02.12.2026 21:00"
+        )
+        with (
+            patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=(page_text, Path("none.png"), day))),
+            patch.object(BOT, "extract_events", return_value=[]),
+            patch.object(BOT, "extract_houses", return_value=[]),
+            patch.object(BOT, "broadcast_to_subscribers", new=AsyncMock()) as broadcast,
+        ):
+            asyncio.run(BOT.check_once())
+            self.assertEqual(broadcast.await_count, 1)
+            self.assertIn("Джерело оновлено: 02.12.2026 21:00", broadcast.await_args.args[0])
+            asyncio.run(BOT.check_once())
+            self.assertEqual(broadcast.await_count, 1)
 
 
 if __name__ == "__main__":
