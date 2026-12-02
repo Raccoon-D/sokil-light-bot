@@ -593,29 +593,37 @@ async def close_accessibility_modal(page):
             continue
 
 
-async def select_today_date(frame, page, target_date):
-    variants = [
-        target_date.strftime("%Y-%m-%d"),
-        target_date.strftime("%d.%m.%Y"),
-        target_date.strftime("%d-%m-%Y"),
-    ]
+async def select_schedule_date(frame, page, preferred_date, fallback_date=None):
+    candidates = [preferred_date]
+    if fallback_date is not None and fallback_date != preferred_date:
+        candidates.append(fallback_date)
+
     selects = frame.locator("select:visible")
-    for i in range(await selects.count()):
-        sel = selects.nth(i)
-        try:
-            options = sel.locator("option")
-            for j in range(await options.count()):
-                opt = options.nth(j)
-                txt = ((await opt.inner_text()) or "").strip()
-                val = ((await opt.get_attribute("value")) or "").strip()
-                if any(v in txt or v in val for v in variants):
-                    await sel.select_option(index=j)
-                    await page.wait_for_timeout(600)
-                    logging.info("Обрано дату ГПВ у списку: %s", txt or val)
-                    return True
-        except Exception:
-            continue
-    return False
+    for candidate in candidates:
+        variants = [
+            candidate.strftime("%Y-%m-%d"),
+            candidate.strftime("%d.%m.%Y"),
+            candidate.strftime("%d-%m-%Y"),
+        ]
+        for i in range(await selects.count()):
+            sel = selects.nth(i)
+            try:
+                options = sel.locator("option")
+                for j in range(await options.count()):
+                    opt = options.nth(j)
+                    txt = ((await opt.inner_text()) or "").strip()
+                    val = ((await opt.get_attribute("value")) or "").strip()
+                    if any(v in txt or v in val for v in variants):
+                        await sel.select_option(index=j)
+                        await page.wait_for_timeout(600)
+                        if candidate == preferred_date:
+                            logging.info("Обрано бажану дату графіка: %s", txt or val)
+                        else:
+                            logging.info("Графік на бажану дату ще не знайдено; обрано доступну дату: %s", txt or val)
+                        return candidate
+            except Exception:
+                continue
+    return None
 
 
 async def _fill_single_field(inp, page, value):
@@ -708,8 +716,8 @@ async def _wait_for_filter_result(page, timeout_ms=10000):
     return False
 
 
-async def fill_address_in_frame(frame, page, target_date):
-    await select_today_date(frame, page, target_date)
+async def fill_address_in_frame(frame, page, preferred_date, fallback_date):
+    selected_date = await select_schedule_date(frame, page, preferred_date, fallback_date)
 
     town_candidates = frame.locator(
         "input[placeholder*='населен' i]:visible, "
@@ -735,7 +743,7 @@ async def fill_address_in_frame(frame, page, target_date):
     )
 
     if town_inp is None and street_inp is None:
-        return False
+        return False, selected_date
 
     try:
         if town_inp is not None:
@@ -749,10 +757,10 @@ async def fill_address_in_frame(frame, page, target_date):
         clicked = await click_select_button(frame, page)
         if clicked:
             await _wait_for_filter_result(page, timeout_ms=10000)
-        return clicked
+        return clicked, selected_date
     except Exception as e:
         logging.warning("Помилка заповнення форми: %s", e)
-    return False
+    return False, selected_date
 
 
 async def _safe_clipped_shot(page, out_path, box):
@@ -865,9 +873,15 @@ async def fetch_site_data():
 
         await page.wait_for_timeout(2000)
         await close_accessibility_modal(page)
+        preferred_schedule_date = today + timedelta(days=1)
+        selected_schedule_date = None
         for frame in page.frames:
             try:
-                if await fill_address_in_frame(frame, page, today):
+                filled, selected_date = await fill_address_in_frame(
+                    frame, page, preferred_schedule_date, today
+                )
+                if filled:
+                    selected_schedule_date = selected_date
                     break
             except Exception:
                 continue
@@ -889,7 +903,7 @@ async def fetch_site_data():
                 continue
 
         full_text = "\n---\n".join(texts)
-        schedule_date = extract_schedule_date(full_text, today)
+        schedule_date = extract_schedule_date(full_text, selected_schedule_date or today)
         try:
             grids_shot = await capture_first_screenshot(page)
         except Exception as e:
@@ -910,7 +924,15 @@ def _format_house_token(h):
     return h
 
 
-def format_styled_message(schedule_date, events, houses, source_updated_at="не вказано"):
+def format_styled_message(schedule_date, events, houses, source_updated_at="не вказано", today=None):
+    today = today or datetime.now(TZ).date()
+    if schedule_date == today + timedelta(days=1):
+        headline = "📅 ГРАФІК НА ЗАВТРА ВЖЕ ОПУБЛІКОВАНО"
+    elif schedule_date > today:
+        headline = f"📅 ОПУБЛІКОВАНО ГРАФІК НА {format_uk_date(schedule_date)}"
+    else:
+        headline = "⚡️ ВІДКЛЮЧЕННЯ СВІТЛА"
+
     times_block = "\n".join(f"• {s:%H:%M}–{e:%H:%M}" for s, e in events)
     formatted_houses = [_format_house_token(h) for h in houses]
     house_rows = []
@@ -919,7 +941,7 @@ def format_styled_message(schedule_date, events, houses, source_updated_at="не
     houses_block = "\n".join(house_rows) if house_rows else "  Не вказані"
 
     return (
-        f"⚡️ ВІДКЛЮЧЕННЯ СВІТЛА\n"
+        f"{headline}\n"
         f"📍 {TOWN_NAME} · вул. {STREET_NAME}\n"
         f"🔌 Черга {QUEUE} · {format_uk_date(schedule_date)}\n\n"
         f"🔴 Час відключень\n{times_block}\n\n"
