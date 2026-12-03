@@ -868,6 +868,25 @@ async def collect_page_text(page):
     return "\n---\n".join(texts)
 
 
+async def launch_browser_context(kwargs, proxy_cfg):
+    browser = AsyncCamoufox(**kwargs)
+    try:
+        return browser, await browser.__aenter__()
+    except Exception as e:
+        if not proxy_cfg:
+            raise
+
+        logging.warning(
+            "Не вдалося запустити браузер через проксі (%s); повторюю без проксі.",
+            type(e).__name__,
+        )
+        fallback_kwargs = dict(kwargs)
+        fallback_kwargs.pop("proxy", None)
+        fallback_kwargs["geoip"] = False
+        browser = AsyncCamoufox(**fallback_kwargs)
+        return browser, await browser.__aenter__()
+
+
 async def fetch_site_data():
     today = datetime.now(TZ).date()
     tomorrow = today + timedelta(days=1)
@@ -884,8 +903,7 @@ async def fetch_site_data():
     if proxy_cfg:
         kwargs["proxy"] = proxy_cfg
 
-    browser = AsyncCamoufox(**kwargs)
-    ctx = await browser.__aenter__()
+    browser, ctx = await launch_browser_context(kwargs, proxy_cfg)
     try:
         page = await ctx.new_page(viewport={"width": 1366, "height": 1400})
         try:
@@ -946,7 +964,9 @@ async def fetch_site_data():
                 next_date = await select_schedule_date(
                     selected_frame, page, tomorrow, None
                 )
-                if next_date is not None and await click_select_button(selected_frame, page):
+                if next_date is None:
+                    logging.info("Дата на завтра ще не з'явилася у списку джерела.")
+                elif await click_select_button(selected_frame, page):
                     await _wait_for_filter_result(page, timeout_ms=10000)
                     next_text = await collect_page_text(page)
                     next_schedule_date = extract_schedule_date(next_text, next_date)
@@ -1181,7 +1201,11 @@ async def main():
             await process_telegram_updates_once(timeout=0)
         except Exception as e:
             logging.warning("Не вдалося прочитати підписки (%s).", type(e).__name__)
-        await check_once()
+        try:
+            await check_once()
+        except Exception as e:
+            logging.error("Перевірка завершилася помилкою (%s).", type(e).__name__)
+            raise SystemExit(1)
         return
     await asyncio.gather(schedule_check_loop(), telegram_updates_loop())
 
