@@ -171,11 +171,11 @@ class SubscriberTests(unittest.TestCase):
         self.assertNotIn("🏠 Будинки", message)
 
     def test_cancelled_schedule_notifies_once_for_confirmed_filter(self):
-        day = date(2026, 12, 3)
+        day = datetime.now(BOT.TZ).date() + timedelta(days=1)
         BOT.save_state({"last_signature": f"{day.isoformat()}|{BOT.QUEUE}|10:00-12:00|1,2"})
         page_text = (
-            "Фільтр: Сокіл | Молодіжна | 4.1\n"
-            "ГПВ на 03.12.2026\n"
+            "Фільтр: Сокіл | Молодіжна | 4.1\\n"
+            f"ГПВ на {day:%d.%m.%Y}\\n"
             "Оновлено: 02.12.2026 21:00"
         )
         with (
@@ -189,6 +189,40 @@ class SubscriberTests(unittest.TestCase):
             self.assertIn("Джерело оновлено: 02.12.2026 21:00", broadcast.await_args.args[0])
             asyncio.run(BOT.check_once())
             self.assertEqual(broadcast.await_count, 1)
+
+    def test_update_timestamp_is_not_used_as_schedule_date(self):
+        fallback = date(2026, 12, 4)
+        self.assertEqual(
+            BOT.extract_schedule_date("Оновлено: 03.12.2026 21:00", fallback),
+            fallback,
+        )
+
+    def test_finished_outages_are_removed_from_upcoming_list(self):
+        now = datetime(2026, 12, 3, 21, 0, tzinfo=BOT.TZ)
+        finished = (
+            datetime(2026, 12, 3, 8, 0, tzinfo=BOT.TZ),
+            datetime(2026, 12, 3, 9, 30, tzinfo=BOT.TZ),
+        )
+        future = (
+            datetime(2026, 12, 4, 8, 0, tzinfo=BOT.TZ),
+            datetime(2026, 12, 4, 9, 30, tzinfo=BOT.TZ),
+        )
+        self.assertEqual(BOT.upcoming_events([finished], now), [])
+        self.assertTrue(BOT.should_check_next_day(date(2026, 12, 3), date(2026, 12, 3), [finished], now))
+        self.assertEqual(BOT.upcoming_events([finished, future], now), [future])
+
+    def test_failed_delivery_retries_the_same_message(self):
+        BOT.ensure_subscriber_state()
+        signature = "2026-12-04|4.1|08:00-09:00"
+        first_message = "Оновлення графіка"
+        with patch.object(BOT, "telegram_send", side_effect=[ConnectionError(), None]) as send:
+            first = asyncio.run(BOT._send_to_subscriber(111222333, first_message, signature))
+            second = asyncio.run(BOT._send_to_subscriber(111222333, "Інший текст", signature))
+        self.assertEqual(first, "failed")
+        self.assertEqual(second, "sent")
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(send.call_args_list[0].args[1], first_message)
+        self.assertEqual(send.call_args_list[1].args[1], first_message)
 
 
 if __name__ == "__main__":
