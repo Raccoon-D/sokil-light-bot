@@ -572,8 +572,9 @@ async def process_telegram_updates_once(timeout=25):
     for update in updates:
         try:
             await handle_telegram_update(update)
-        except Exception:
-            logging.exception("Помилка обробки команди Telegram.")
+        except Exception as e:
+            # Requests exceptions can contain the full Telegram API URL, including the bot token.
+            logging.warning("Помилка обробки команди Telegram (%s).", type(e).__name__)
         update_id = update.get("update_id")
         if update_id is not None:
             set_last_update_id(update_id)
@@ -769,7 +770,7 @@ async def fill_address_in_frame(frame, page, preferred_date, fallback_date):
             await _wait_for_filter_result(page, timeout_ms=10000)
         return clicked, selected_date
     except Exception as e:
-        logging.warning("Помилка заповнення форми: %s", e)
+        logging.warning("Помилка заповнення форми (%s).", type(e).__name__)
     return False, selected_date
 
 
@@ -890,7 +891,7 @@ async def fetch_site_data():
         try:
             await page.goto(SOURCE_URL, wait_until="domcontentloaded", timeout=60000)
         except Exception as e:
-            logging.warning("Помилка завантаження сторінки: %s", e)
+            logging.warning("Помилка завантаження сторінки (%s).", type(e).__name__)
 
         solved = False
         for attempt in range(1, 5):
@@ -899,7 +900,7 @@ async def fetch_site_data():
             try:
                 solved = await solve_captcha(page, captcha_type="cloudflare", challenge_type="interstitial")
             except Exception as e:
-                logging.warning("Помилка solve_captcha (%s/4): %s", attempt, e)
+                logging.warning("Помилка solve_captcha (%s/4, %s).", attempt, type(e).__name__)
                 solved = False
             if solved:
                 break
@@ -971,7 +972,7 @@ async def fetch_site_data():
         try:
             grids_shot = await capture_first_screenshot(page)
         except Exception as e:
-            logging.error("Не вдалося зробити 1-й скріншот: %s", e)
+            logging.error("Не вдалося зробити 1-й скріншот (%s).", type(e).__name__)
             grids_shot = SHOT_GRIDS_FILE
     finally:
         try:
