@@ -240,19 +240,15 @@ def extract_update_stamp(page_text):
 
 
 def extract_schedule_date(page_text, fallback_date):
-    m_gpv = re.search(
+    match = re.search(
         r"ГПВ\s+на\s+(\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}-\d{1,2}-\d{1,2})",
         page_text,
     )
-    if m_gpv:
-        parsed = parse_date(m_gpv.group(1))
+    if match:
+        parsed = parse_date(match.group(1))
         if parsed:
             return parsed
-    upd = extract_update_stamp(page_text)
-    if upd != "не вказано":
-        parsed_upd = parse_date(upd)
-        if parsed_upd:
-            return parsed_upd
+    # "Оновлено" is the publication timestamp, not the schedule's date.
     return fallback_date
 
 
@@ -401,43 +397,52 @@ def _is_unreachable_chat_error(error):
 
 
 async def _send_to_subscriber(chat_id, message, signature, photo_path=None, caption=""):
-    has_photo = photo_path is not None and photo_path.exists()
+    has_photo = photo_path is not None and photo_path.exists() and len(message) <= 950
     state = load_subscriber_state()
     delivery_key = str(chat_id)
     delivery = state["deliveries"].get(delivery_key, {})
-    if delivery.get("signature") != signature:
-        delivery = {"signature": signature, "text_sent": False, "photo_sent": not has_photo}
 
-    text_sent_now = False
-    if not delivery.get("text_sent"):
-        try:
-            await asyncio.to_thread(telegram_send, chat_id, message)
-        except Exception as e:
-            logging.warning("Повідомлення не надіслано одному підписнику (%s).", type(e).__name__)
-            if _is_unreachable_chat_error(e):
-                remove_subscriber(chat_id)
-                logging.info("Видалив недоступний чат зі списку підписників.")
-            return "failed"
-        text_sent_now = True
-        delivery["text_sent"] = True
-        state = load_subscriber_state()
+    if delivery.get("signature") != signature:
+        delivery = {
+            "signature": signature,
+            "message": message,
+            "text_sent": False,
+            "photo_sent": not has_photo,
+        }
         state["deliveries"][delivery_key] = delivery
         save_subscriber_state(state)
+    else:
+        # Retry the exact same text after a temporary Telegram/network failure.
+        message = delivery.get("message") or message
+        delivery.setdefault("message", message)
 
-    if has_photo and not delivery.get("photo_sent"):
-        try:
-            await asyncio.to_thread(telegram_send_photo, chat_id, photo_path, caption)
+    if delivery.get("text_sent"):
+        return "already_sent"
+
+    try:
+        if has_photo:
+            await asyncio.to_thread(telegram_send_photo, chat_id, photo_path, message)
             delivery["photo_sent"] = True
-            state = load_subscriber_state()
-            state["deliveries"][delivery_key] = delivery
-            save_subscriber_state(state)
-        except Exception as e:
-            logging.warning("Фото не надіслано одному підписнику (%s).", type(e).__name__)
-    return "sent" if text_sent_now else "already_sent"
+        else:
+            await asyncio.to_thread(telegram_send, chat_id, message)
+            delivery["photo_sent"] = True
+    except Exception as e:
+        logging.warning("Повідомлення не надіслано одному підписнику (%s).", type(e).__name__)
+        if _is_unreachable_chat_error(e):
+            remove_subscriber(chat_id)
+            logging.info("Видалив недоступний чат зі списку підписників.")
+        return "failed"
+
+    delivery["text_sent"] = True
+    state = load_subscriber_state()
+    state["deliveries"][delivery_key] = delivery
+    save_subscriber_state(state)
+    return "sent"
 
 
-async def broadcast_to_subscribers(message, signature, photo_path=None, caption=""):
-    subscribers = load_subscriber_state()["subscribers"]
+async def broadcast_to_subscribers(message, signature, photo_path=None, caption="", only_pending=False):
+    state = load_subscriber_state()
+    subscribers = state["subscribers"]
     if not subscribers:
         logging.info("Немає підписників. Щоб отримувати графік, відкрийте бота й надішліть /start.")
         return
@@ -445,6 +450,12 @@ async def broadcast_to_subscribers(message, signature, photo_path=None, caption=
     logging.info("Перевіряю сповіщення для підписників: %s", len(subscribers))
     sent = skipped = failed = 0
     for chat_id in subscribers:
+        if only_pending:
+            delivery = state.get("deliveries", {}).get(str(chat_id), {})
+            if delivery.get("signature") != signature or delivery.get("text_sent"):
+                skipped += 1
+                continue
+
         result = await _send_to_subscriber(chat_id, message, signature, photo_path, caption)
         if result == "sent":
             sent += 1
@@ -452,10 +463,9 @@ async def broadcast_to_subscribers(message, signature, photo_path=None, caption=
             skipped += 1
         else:
             failed += 1
-        # Telegram limits bulk sending; a small pause also avoids bursty requests.
         await asyncio.sleep(0.05)
     logging.info(
-        "Telegram: прийнято повідомлень %s; пропущено повторів %s; помилок %s.",
+        "Telegram: надіслано %s; пропущено %s; помилок %s.",
         sent,
         skipped,
         failed,
@@ -829,9 +839,37 @@ async def capture_first_screenshot(page):
     return SHOT_GRIDS_FILE
 
 
-async def fetch_site_data():
+def upcoming_events(events, now=None):
+    now = now or datetime.now(TZ)
+    return [(start, end) for start, end in events if end > now]
+
+
+def should_check_next_day(schedule_date, today, events, now=None):
+    return schedule_date == today and not upcoming_events(events, now)
+
+
+async def collect_page_text(page):
     texts = []
+    for frame in page.frames:
+        try:
+            rows_text = await frame.evaluate(
+                """() => {
+                    const rows = Array.from(document.querySelectorAll('tr'))
+                        .map(r => Array.from(r.querySelectorAll('th, td')).map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean).join(' | '))
+                        .filter(Boolean).join('\\n');
+                    return (rows + '\\n' + (document.body ? document.body.innerText : '')).trim();
+                }"""
+            )
+            if rows_text:
+                texts.append(rows_text)
+        except Exception:
+            continue
+    return "\n---\n".join(texts)
+
+
+async def fetch_site_data():
     today = datetime.now(TZ).date()
+    tomorrow = today + timedelta(days=1)
     kwargs = {
         "headless": True,
         "geoip": True,
@@ -873,38 +911,63 @@ async def fetch_site_data():
 
         await page.wait_for_timeout(2000)
         await close_accessibility_modal(page)
-        preferred_schedule_date = today
-        fallback_schedule_date = today + timedelta(days=1)
         selected_schedule_date = None
+        selected_frame = None
         for frame in page.frames:
             try:
                 filled, selected_date = await fill_address_in_frame(
-                    frame, page, preferred_schedule_date, fallback_schedule_date
+                    frame, page, today, tomorrow
                 )
                 if filled:
                     selected_schedule_date = selected_date
+                    selected_frame = frame
                     break
             except Exception:
                 continue
         await close_accessibility_modal(page)
 
-        for frame in page.frames:
-            try:
-                rows_text = await frame.evaluate(
-                    """() => {
-                        const rows = Array.from(document.querySelectorAll('tr'))
-                            .map(r => Array.from(r.querySelectorAll('th, td')).map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean).join(' | '))
-                            .filter(Boolean).join('\\n');
-                        return (rows + '\\n' + (document.body ? document.body.innerText : '')).trim();
-                    }"""
-                )
-                if rows_text:
-                    texts.append(rows_text)
-            except Exception:
-                continue
+        full_text = await collect_page_text(page)
+        schedule_date = extract_schedule_date(
+            full_text, selected_schedule_date or today
+        )
+        events = extract_events(full_text, schedule_date)
+        now = datetime.now(TZ)
 
-        full_text = "\n---\n".join(texts)
-        schedule_date = extract_schedule_date(full_text, selected_schedule_date or today)
+        if (
+            selected_frame is not None
+            and schedule_date == today
+            and should_check_next_day(schedule_date, today, events, now)
+        ):
+            pending_cancellation = find_removed_nearest_event(
+                load_state().get("last_signature", ""), events, schedule_date, now
+            )
+            if pending_cancellation is None:
+                next_date = await select_schedule_date(
+                    selected_frame, page, tomorrow, None
+                )
+                if next_date is not None and await click_select_button(selected_frame, page):
+                    await _wait_for_filter_result(page, timeout_ms=10000)
+                    next_text = await collect_page_text(page)
+                    next_schedule_date = extract_schedule_date(next_text, next_date)
+                    if (
+                        has_filtered_target_context(next_text)
+                        and next_schedule_date == next_date
+                    ):
+                        full_text = next_text
+                        schedule_date = next_schedule_date
+                        logging.info(
+                            "На сьогодні не залишилося актуальних відключень; обрано наступну дату: %s",
+                            schedule_date.isoformat(),
+                        )
+                    else:
+                        logging.warning(
+                            "Не вдалося підтвердити графік на наступну дату; залишаю сьогоднішній результат."
+                        )
+            else:
+                logging.info(
+                    "Спершу надсилаю зміну сьогоднішнього графіка; наступну дату перевірю наступним запуском."
+                )
+
         try:
             grids_shot = await capture_first_screenshot(page)
         except Exception as e:
@@ -1010,27 +1073,35 @@ async def check_once():
         logging.warning("Cloudflare Challenge — пропускаю без відправки в Telegram.")
         return
 
+    now = datetime.now(TZ)
     events = extract_events(text, schedule_date)
-    houses = extract_houses(text)
+    upcoming = upcoming_events(events, now)
     source_updated_at = extract_update_stamp(text)
-    logging.info("events_count=%s | houses_count=%s", len(events), len(houses))
+    logging.info("events_count=%s | future_events_count=%s", len(events), len(upcoming))
+
+    state = load_state()
+    previous_signature = state.get("last_signature", "")
 
     if not events:
         if not has_filtered_target_context(text):
             logging.warning("Не знайдено підтвердження фільтра адреси; повідомлення про скасування пропускаю.")
             return
 
-        state = load_state()
         removed_event = find_removed_nearest_event(
-            state.get("last_signature", ""), [], schedule_date
+            previous_signature, [], schedule_date, now
         )
         empty_signature = f"{schedule_date.isoformat()}|{QUEUE}|none"
         active_prefix = f"{schedule_date.isoformat()}|{QUEUE}|"
         had_active_schedule = (
-            state.get("last_signature", "").startswith(active_prefix)
-            and state.get("last_signature") != empty_signature
+            previous_signature.startswith(active_prefix)
+            and previous_signature != empty_signature
         )
-        if had_active_schedule:
+        if schedule_date == now.date() and removed_event is None:
+            logging.info("На сьогодні більше немає актуальних відключень; застаріле повідомлення не надсилаю.")
+            await broadcast_to_subscribers(
+                "", previous_signature, only_pending=True
+            )
+        elif had_active_schedule:
             await broadcast_to_subscribers(
                 format_cancellation_message(schedule_date, source_updated_at, removed_event),
                 f"{empty_signature}|cancelled",
@@ -1043,12 +1114,10 @@ async def check_once():
         return
 
     intervals_sig = ",".join(f"{s:%H:%M}-{e:%H:%M}" for s, e in events)
-    houses_sig = ",".join(houses)
-    signature = f"{schedule_date.isoformat()}|{QUEUE}|{intervals_sig}|{houses_sig}"
+    signature = f"{schedule_date.isoformat()}|{QUEUE}|{intervals_sig}"
 
-    state = load_state()
     removed_event = find_removed_nearest_event(
-        state.get("last_signature", ""), events, schedule_date
+        previous_signature, events, schedule_date, now
     )
     if removed_event is not None:
         logging.info(
@@ -1056,11 +1125,27 @@ async def check_once():
             removed_event[0].strftime("%H:%M"),
             removed_event[1].strftime("%H:%M"),
         )
+
+    if schedule_date == now.date() and not upcoming:
+        if removed_event is not None:
+            message = format_cancellation_message(
+                schedule_date, source_updated_at, removed_event
+            )
+            await broadcast_to_subscribers(message, signature)
+        else:
+            logging.info("На сьогодні залишилися лише минулі інтервали; повторне застаріле сповіщення пропускаю.")
+            await broadcast_to_subscribers(
+                "", signature, only_pending=True
+            )
+        state["last_signature"] = signature
+        save_state(state)
+        return
+
     msg = format_styled_message(
-        schedule_date, events, houses, source_updated_at, removed_event=removed_event
+        schedule_date, upcoming, [], source_updated_at, removed_event=removed_event
     )
-    if state.get("last_signature") == signature:
-        logging.info("Розклад той самий; перевіряю лише нових підписників і невдалі надсилання.")
+    if previous_signature == signature:
+        logging.info("Розклад той самий; перевіряю лише невдалі надсилання.")
 
     await broadcast_to_subscribers(
         msg,
@@ -1071,7 +1156,7 @@ async def check_once():
 
     state["last_signature"] = signature
     save_state(state)
-    await send_due_reminders(events)
+    await send_due_reminders(upcoming, now=now)
 
 
 async def schedule_check_loop():
