@@ -868,6 +868,47 @@ async def collect_page_text(page):
     return "\n---\n".join(texts)
 
 
+async def fetch_address_schedule_for_date(page, target_date):
+    try:
+        await page.goto(SOURCE_URL, wait_until="domcontentloaded", timeout=60000)
+    except Exception as e:
+        logging.warning("Не вдалося повторно відкрити форму (%s).", type(e).__name__)
+        return ""
+
+    await page.wait_for_timeout(1500)
+    await close_accessibility_modal(page)
+
+    for frame in page.frames:
+        try:
+            selected_date = await select_schedule_date(
+                frame, page, target_date, None
+            )
+            if selected_date != target_date:
+                continue
+
+            filled, confirmed_date = await fill_address_in_frame(
+                frame, page, target_date, None
+            )
+            if not filled or confirmed_date != target_date:
+                continue
+
+            await _wait_for_filter_result(page, timeout_ms=10000)
+            await page.wait_for_timeout(500)
+            return await collect_page_text(page)
+        except Exception as e:
+            logging.warning(
+                "Не вдалося перевірити дату %s у формі (%s).",
+                target_date.isoformat(),
+                type(e).__name__,
+            )
+
+    logging.info(
+        "Не вдалося вибрати дату %s у формі джерела.",
+        target_date.isoformat(),
+    )
+    return ""
+
+
 async def launch_browser_context(kwargs, proxy_cfg):
     browser = AsyncCamoufox(**kwargs)
     try:
@@ -961,29 +1002,27 @@ async def fetch_site_data():
                 load_state().get("last_signature", ""), events, schedule_date, now
             )
             if pending_cancellation is None:
-                next_date = await select_schedule_date(
-                    selected_frame, page, tomorrow, None
-                )
-                if next_date is None:
-                    logging.info("Дата на завтра ще не з'явилася у списку джерела.")
-                elif await click_select_button(selected_frame, page):
-                    await _wait_for_filter_result(page, timeout_ms=10000)
-                    next_text = await collect_page_text(page)
-                    next_schedule_date = extract_schedule_date(next_text, next_date)
+                # The address submission navigates to a results page that has no date selector.
+                # Reopen the original form before switching to tomorrow.
+                next_text = await fetch_address_schedule_for_date(page, tomorrow)
+                if next_text:
+                    next_schedule_date = extract_schedule_date(next_text, tomorrow)
                     if (
                         has_filtered_target_context(next_text)
-                        and next_schedule_date == next_date
+                        and next_schedule_date == tomorrow
                     ):
                         full_text = next_text
                         schedule_date = next_schedule_date
                         logging.info(
-                            "На сьогодні не залишилося актуальних відключень; обрано наступну дату: %s",
+                            "На сьогодні не залишилося актуальних відключень; перевірено графік на: %s",
                             schedule_date.isoformat(),
                         )
                     else:
                         logging.warning(
                             "Не вдалося підтвердити графік на наступну дату; залишаю сьогоднішній результат."
                         )
+                else:
+                    logging.info("На формі джерела дата на завтра поки недоступна.")
             else:
                 logging.info(
                     "Спершу надсилаю зміну сьогоднішнього графіка; наступну дату перевірю наступним запуском."
