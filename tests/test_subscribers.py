@@ -225,6 +225,63 @@ class SubscriberTests(unittest.TestCase):
         self.assertEqual(send.call_args_list[1].args[1], first_message)
 
 
+    def test_today_is_kept_when_it_has_a_future_outage(self):
+        day = date(2026, 12, 3)
+        now = datetime(2026, 12, 3, 7, 0, tzinfo=BOT.TZ)
+        later_today = (
+            datetime(2026, 12, 3, 8, 0, tzinfo=BOT.TZ),
+            datetime(2026, 12, 3, 9, 30, tzinfo=BOT.TZ),
+        )
+        self.assertFalse(BOT.should_check_next_day(day, day, [later_today], now))
+
+    def test_tomorrow_check_reopens_form_and_selects_requested_date(self):
+        class FakePage:
+            frames = ["address-form"]
+
+            async def goto(self, url, **kwargs):
+                self.url = url
+
+            async def wait_for_timeout(self, milliseconds):
+                return None
+
+        page = FakePage()
+        tomorrow = date(2026, 12, 4)
+        with (
+            patch.object(BOT, "close_accessibility_modal", new=AsyncMock()),
+            patch.object(BOT, "select_schedule_date", new=AsyncMock(return_value=tomorrow)) as select_date,
+            patch.object(BOT, "fill_address_in_frame", new=AsyncMock(return_value=(True, tomorrow))) as fill_address,
+            patch.object(BOT, "_wait_for_filter_result", new=AsyncMock()),
+            patch.object(BOT, "collect_page_text", new=AsyncMock(return_value="filtered Dec 4")),
+        ):
+            result = asyncio.run(BOT.fetch_address_schedule_for_date(page, tomorrow))
+
+        self.assertEqual(page.url, BOT.SOURCE_URL)
+        self.assertEqual(result, "filtered Dec 4")
+        select_date.assert_awaited_once_with("address-form", page, tomorrow, None)
+        fill_address.assert_awaited_once_with("address-form", page, tomorrow, None)
+
+    def test_tomorrow_is_not_submitted_when_date_option_is_missing(self):
+        class FakePage:
+            frames = ["address-form"]
+
+            async def goto(self, url, **kwargs):
+                self.url = url
+
+            async def wait_for_timeout(self, milliseconds):
+                return None
+
+        page = FakePage()
+        tomorrow = date(2026, 12, 4)
+        with (
+            patch.object(BOT, "close_accessibility_modal", new=AsyncMock()),
+            patch.object(BOT, "select_schedule_date", new=AsyncMock(return_value=None)),
+            patch.object(BOT, "fill_address_in_frame", new=AsyncMock()) as fill_address,
+        ):
+            result = asyncio.run(BOT.fetch_address_schedule_for_date(page, tomorrow))
+
+        self.assertEqual(result, "")
+        fill_address.assert_not_awaited()
+
     def test_proxy_startup_failure_retries_without_proxy(self):
         created = []
 
