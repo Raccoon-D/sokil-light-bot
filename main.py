@@ -1164,8 +1164,8 @@ async def schedule_check_loop():
     while True:
         try:
             await check_once()
-        except Exception:
-            logging.exception("Помилка перевірки")
+        except Exception as e:
+            logging.error("Помилка перевірки (%s).", type(e).__name__)
         await asyncio.sleep(CHECK_EVERY_SECONDS)
 
 
