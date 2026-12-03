@@ -225,6 +225,36 @@ class SubscriberTests(unittest.TestCase):
         self.assertEqual(send.call_args_list[1].args[1], first_message)
 
 
+    def test_proxy_startup_failure_retries_without_proxy(self):
+        created = []
+
+        class FakeBrowser:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                created.append(kwargs)
+
+            async def __aenter__(self):
+                if "proxy" in self.kwargs:
+                    raise RuntimeError("proxy returned 402")
+                return "browser-context"
+
+            async def __aexit__(self, *args):
+                return None
+
+        with patch.object(BOT, "AsyncCamoufox", FakeBrowser):
+            browser, context = asyncio.run(
+                BOT.launch_browser_context(
+                    {"geoip": True, "proxy": {"server": "http://proxy.invalid"}},
+                    {"server": "http://proxy.invalid"},
+                )
+            )
+
+        self.assertEqual(context, "browser-context")
+        self.assertEqual(len(created), 2)
+        self.assertNotIn("proxy", created[1])
+        self.assertFalse(created[1]["geoip"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
