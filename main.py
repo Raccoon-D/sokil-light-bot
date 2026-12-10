@@ -179,6 +179,15 @@ def load_subscriber_state():
             data["setup"] = {}
         if not isinstance(data.get("last_check"), dict):
             data["last_check"] = {}
+        clean_locations = {}
+        for raw_id, location in data["locations"].items():
+            if not isinstance(location, dict):
+                continue
+            town = str(location.get("town", "")).strip()[:80]
+            street = str(location.get("street", "")).strip()[:100]
+            if town and street:
+                clean_locations[str(raw_id)] = {"town": town, "street": street}
+        data["locations"] = clean_locations
         for chat_id in data["subscribers"]:
             data["locations"].setdefault(
                 str(chat_id), {"town": TOWN_NAME, "street": STREET_NAME}
@@ -210,7 +219,7 @@ def add_subscriber(chat_id):
         return False
     data["subscribers"].append(chat_id)
     data["subscribers"] = sorted(set(data["subscribers"]))
-    data.setdefault("locations", {})[str(chat_id)] = {"town": TOWN_NAME, "street": STREET_NAME}
+    data.setdefault("locations", {}).setdefault(str(chat_id), {"town": TOWN_NAME, "street": STREET_NAME})
     save_subscriber_state(data)
     return True
 
