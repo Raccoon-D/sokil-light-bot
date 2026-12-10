@@ -622,7 +622,7 @@ async def handle_telegram_update(update):
             data = load_subscriber_state()
             data.setdefault("setup", {})[str(chat_id)] = {"step": "town"}
             save_subscriber_state(data)
-            answer = "✅ Ви підписані. Надішліть назву міста або села, щоб налаштувати графік.\n/cancel — скасувати налаштування."
+            answer = "✅ Ви підписалися. Надішліть назву міста або села, щоб налаштувати графік.\n/cancel — скасувати налаштування."
         else:
             location = subscriber_location(chat_id)
             answer = (
@@ -983,9 +983,12 @@ async def fetch_address_schedule_for_date(page, target_date, town_name=None, str
             if selected_date != target_date:
                 continue
 
-            filled, confirmed_date = await fill_address_in_frame(
-                frame, page, target_date, None, town_name, street_name
-            )
+            if town_name == TOWN_NAME and street_name == STREET_NAME:
+                filled, confirmed_date = await fill_address_in_frame(frame, page, target_date, None)
+            else:
+                filled, confirmed_date = await fill_address_in_frame(
+                    frame, page, target_date, None, town_name, street_name
+                )
             if not filled or confirmed_date != target_date:
                 continue
 
@@ -1074,9 +1077,12 @@ async def fetch_site_data(town_name=None, street_name=None):
         selected_frame = None
         for frame in page.frames:
             try:
-                filled, selected_date = await fill_address_in_frame(
-                    frame, page, today, tomorrow, town_name, street_name
-                )
+                if town_name == TOWN_NAME and street_name == STREET_NAME:
+                    filled, selected_date = await fill_address_in_frame(frame, page, today, tomorrow)
+                else:
+                    filled, selected_date = await fill_address_in_frame(
+                        frame, page, today, tomorrow, town_name, street_name
+                    )
                 if filled:
                     selected_schedule_date = selected_date
                     selected_frame = frame
