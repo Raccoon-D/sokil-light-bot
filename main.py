@@ -397,18 +397,44 @@ def format_uk_date(d):
     return f"{d.day} {month_name} {d.year}"
 
 
-def telegram_send(chat_id, message):
+def telegram_send(chat_id, message, reply_markup=None):
     safe_msg = html.unescape(message)[:4000]
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": chat_id, "text": safe_msg, "disable_web_page_preview": True}
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
     r = requests.post(
         url,
-        json={"chat_id": chat_id, "text": safe_msg, "disable_web_page_preview": True},
+        json=payload,
         timeout=20,
     )
     r.raise_for_status()
     payload = r.json()
     if not payload.get("ok"):
         raise RuntimeError("Telegram sendMessage failed")
+
+
+def telegram_send_menu(chat_id, message):
+    state = load_subscriber_state()
+    subscribed = int(chat_id) in state.get("subscribers", [])
+    if subscribed:
+        keyboard = [
+            [{"text": "📍 Змінити адресу", "callback_data": "settings"}],
+            [
+                {"text": "📊 Мій статус", "callback_data": "status"},
+                {"text": "🧪 Тест", "callback_data": "test"},
+            ],
+            [{"text": "🔕 Відписатися", "callback_data": "stop"}],
+        ]
+    else:
+        keyboard = [[{"text": "🔔 Підписатися", "callback_data": "start"}]]
+    telegram_send(chat_id, message, {"inline_keyboard": keyboard})
+
+
+def telegram_answer_callback(callback_id):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery"
+    response = requests.post(url, json={"callback_query_id": callback_id}, timeout=10)
+    response.raise_for_status()
 
 
 def telegram_send_photo(chat_id, photo_path, caption=""):
@@ -433,7 +459,7 @@ def telegram_get_updates(offset, timeout=25):
         params={
             "offset": offset,
             "timeout": timeout,
-            "allowed_updates": json.dumps(["message"]),
+            "allowed_updates": json.dumps(["message", "callback_query"]),
         },
         timeout=timeout + 10,
     )
@@ -582,15 +608,56 @@ async def send_due_reminders(events, now=None, recipient_ids=None):
             await asyncio.sleep(0.05)
 
 
-async def _reply_to_user(chat_id, message):
+async def _reply_to_user(chat_id, message, with_menu=False):
     try:
-        await asyncio.to_thread(telegram_send, chat_id, message)
+        sender = telegram_send_menu if with_menu else telegram_send
+        await asyncio.to_thread(sender, chat_id, message)
         logging.info("Telegram підтвердив приватну відповідь.")
     except Exception as e:
         logging.warning("Не вдалося відповісти в Telegram (%s).", type(e).__name__)
 
 
+async def handle_menu_action(chat_id, action):
+    if action == "start":
+        added = add_subscriber(chat_id)
+        data = load_subscriber_state()
+        data.setdefault("setup", {})[str(chat_id)] = {"step": "town"}
+        save_subscriber_state(data)
+        message = "✅ Підписку увімкнено. Напиши місто або село, потім вулицю."
+        await _reply_to_user(chat_id, message, with_menu=True)
+    elif action == "settings":
+        data = load_subscriber_state()
+        data.setdefault("setup", {})[str(chat_id)] = {"step": "town"}
+        save_subscriber_state(data)
+        await _reply_to_user(chat_id, "Напиши назву міста або села. Потім попрошу вулицю.\n/cancel — скасувати.", with_menu=True)
+    elif action == "status":
+        data = load_subscriber_state()
+        location = data.get("locations", {}).get(str(chat_id), {"town": TOWN_NAME, "street": STREET_NAME})
+        checked = data.get("last_check", {}).get(str(chat_id), "ще не перевірявся")
+        await _reply_to_user(chat_id, f"📍 Адреса: {location.get('town')} · {location.get('street')}\n🕒 Остання перевірка: {checked}", with_menu=True)
+    elif action == "test":
+        await _reply_to_user(chat_id, "✅ Зв’язок працює: бот може надсилати вам повідомлення.", with_menu=True)
+    elif action == "stop":
+        removed = remove_subscriber(chat_id)
+        answer = "Підписку вимкнено." if removed else "Ви вже не підписані."
+        await _reply_to_user(chat_id, answer, with_menu=True)
+    elif action == "menu":
+        await _reply_to_user(chat_id, "Оберіть дію:", with_menu=True)
+
+
 async def handle_telegram_update(update):
+    callback = update.get("callback_query") or {}
+    if callback:
+        message = callback.get("message") or {}
+        chat = message.get("chat") or {}
+        if chat.get("type") != "private" or not chat.get("id"):
+            return
+        callback_id = callback.get("id")
+        if callback_id:
+            await asyncio.to_thread(telegram_answer_callback, callback_id)
+        await handle_menu_action(chat["id"], str(callback.get("data", "")))
+        return
+
     message = update.get("message") or {}
     chat = message.get("chat") or {}
     if chat.get("type") != "private":
@@ -622,6 +689,7 @@ async def handle_telegram_update(update):
                 chat_id,
                 f"✅ Адресу збережено: {setup.get('town')} · {street}.\n"
                 "Перевірю графік для цієї адреси під час наступного запуску.",
+                with_menu=True,
             )
         return
 
@@ -636,6 +704,7 @@ async def handle_telegram_update(update):
         await _reply_to_user(
             chat_id,
             "✅ Тест успішний: бот може надсилати повідомлення в цей приватний чат.",
+            with_menu=True,
         )
     elif command == "/start":
         added = add_subscriber(chat_id)
@@ -650,32 +719,35 @@ async def handle_telegram_update(update):
                 f"Ви вже підписані на сповіщення для {location['town']} · {location['street']}.\n"
                 "/settings — змінити адресу\n/status — стан бота\n/stop — відписатися."
             )
-        await _reply_to_user(chat_id, answer)
+        await _reply_to_user(chat_id, answer, with_menu=True)
     elif command in {"/stop", "/unsubscribe"}:
         removed = remove_subscriber(chat_id)
         answer = "Підписку вимкнено." if removed else "Ви не були підписані. Надішліть /start, щоб підписатися."
-        await _reply_to_user(chat_id, answer)
+        await _reply_to_user(chat_id, answer, with_menu=True)
     elif command == "/settings":
         data = load_subscriber_state()
         data.setdefault("setup", {})[str(chat_id)] = {"step": "town"}
         save_subscriber_state(data)
-        await _reply_to_user(chat_id, "Надішли назву міста або села для графіка.\n/cancel — скасувати вибір.")
+        await _reply_to_user(chat_id, "Надішли назву міста або села для графіка.\n/cancel — скасувати вибір.", with_menu=True)
     elif command == "/cancel":
         data = load_subscriber_state()
         data.setdefault("setup", {}).pop(str(chat_id), None)
         save_subscriber_state(data)
-        await _reply_to_user(chat_id, "Вибір адреси скасовано.")
+        await _reply_to_user(chat_id, "Вибір адреси скасовано.", with_menu=True)
     elif command == "/status":
         data = load_subscriber_state()
         location = data.get("locations", {}).get(str(chat_id), {"town": TOWN_NAME, "street": STREET_NAME})
         checked = data.get("last_check", {}).get(str(chat_id), "ще не перевірявся")
-        await _reply_to_user(chat_id, f"📍 Адреса: {location.get('town')} · {location.get('street')}\n🕒 Остання перевірка: {checked}")
+        await _reply_to_user(chat_id, f"📍 Адреса: {location.get('town')} · {location.get('street')}\n🕒 Остання перевірка: {checked}", with_menu=True)
+    elif command == "/menu":
+        await _reply_to_user(chat_id, "Оберіть дію:", with_menu=True)
     elif command in {"/help", "/subscribe"}:
         await _reply_to_user(
             chat_id,
             "Сповіщення надсилаються підписникам бота.\n"
             "/start — підписатися\n/settings — вибрати адресу\n/status — стан і адреса\n"
             "/stop — відписатися\n/test — перевірити зв’язок",
+            with_menu=True,
         )
 
 
