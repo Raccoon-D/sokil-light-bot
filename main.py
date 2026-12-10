@@ -298,6 +298,24 @@ def extract_schedule_date(page_text, fallback_date):
     return fallback_date
 
 
+def extract_queue_for_address(page_text, town_name, street_name):
+    queue_pattern = re.compile(r"(?<![\d.])([1-6]\.[1-2])(?!\d)")
+    labeled_pattern = re.compile(r"(?:черга|група)\s*[:№]?\s*([1-6]\.[1-2])", re.IGNORECASE)
+    lines = page_text.splitlines()
+    candidates = []
+    for index, line in enumerate(lines):
+        low = line.casefold()
+        if "фільтр:" in low or town_name.casefold() in low or street_name.casefold() in low:
+            context = " ".join(lines[max(0, index - 1): min(len(lines), index + 2)])
+            labeled = labeled_pattern.findall(context)
+            candidates.extend(labeled or queue_pattern.findall(context))
+    unique = list(dict.fromkeys(candidates))
+    if len(unique) == 1:
+        return unique[0]
+    all_queues = list(dict.fromkeys(queue_pattern.findall(page_text)))
+    return all_queues[0] if len(all_queues) == 1 else None
+
+
 def _house_sort_key(item):
     m = re.match(r"^(\d+)([а-яіїєґa-z]*)$", item.strip(), flags=re.IGNORECASE)
     if m:
@@ -340,7 +358,7 @@ def extract_houses(page_text):
     return sorted(tokens, key=_house_sort_key)
 
 
-def extract_events(page_text, default_date):
+def extract_events(page_text, default_date, queue=None):
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in page_text.splitlines()]
     lines = [line for line in lines if line]
     current_date = extract_schedule_date(page_text, default_date)
@@ -353,7 +371,10 @@ def extract_events(page_text, default_date):
 
         low = line.lower()
         neighbor = " | ".join(lines[max(0, idx - 1) : min(len(lines), idx + 2)])
-        has_queue = bool(QUEUE_RE.search(line) or QUEUE_RE.search(neighbor))
+        queue_pattern = QUEUE_RE if queue is None else re.compile(
+            rf"(?<![\d.]){re.escape(queue)}(?!\d)"
+        )
+        has_queue = bool(queue_pattern.search(line) or queue_pattern.search(neighbor))
         has_addr = ("сокіл" in low or "молодіжна" in low or "фільтр:" in low)
         if not (has_queue and (has_addr or TIME_RE.search(line) or TIME_RE.search(neighbor))):
             continue
@@ -1095,7 +1116,8 @@ async def fetch_site_data(town_name=None, street_name=None):
         schedule_date = extract_schedule_date(
             full_text, selected_schedule_date or today
         )
-        events = extract_events(full_text, schedule_date)
+        queue_for_address = extract_queue_for_address(full_text, town_name, street_name)
+        events = extract_events(full_text, schedule_date, queue_for_address)
         now = datetime.now(TZ)
 
         if (
@@ -1245,11 +1267,11 @@ async def check_location(town_name, street_name, recipient_ids):
         return
 
     now = datetime.now(TZ)
-    queue_match = re.search(r"черга\s*[:№]?\s*([1-6]\.[1-2])", text, flags=re.IGNORECASE)
-    if not queue_match:
-        queue_match = QUEUE_RE.search(text)
-    CURRENT_QUEUE = queue_match.group(1) if queue_match else QUEUE
-    events = extract_events(text, schedule_date)
+    CURRENT_QUEUE = extract_queue_for_address(text, town_name, street_name)
+    if CURRENT_QUEUE is None:
+        logging.warning("Не вдалося надійно визначити чергу для вибраної адреси; повідомлення не надсилаю.")
+        return
+    events = extract_events(text, schedule_date, CURRENT_QUEUE)
     upcoming = upcoming_events(events, now)
     source_updated_at = extract_update_stamp(text)
     logging.info("events_count=%s | future_events_count=%s", len(events), len(upcoming))
