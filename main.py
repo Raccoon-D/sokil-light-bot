@@ -28,12 +28,14 @@ STREET_NAME = "Молодіжна"
 TZ = ZoneInfo("Europe/Kyiv")
 
 STATE_FILE = Path("state.json")
-SUBSCRIBERS_FILE = Path("subscribers.enc")
+SUBSCRIBERS_FILE = Path(os.getenv("SUBSCRIBERS_FILE", "subscribers.enc"))
 SHOT_GRIDS_FILE = Path("schedule_grids.png")
 
 PROXY_URL = os.getenv("PROXY_URL", "").strip() or None
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+SHARED_DEDUPE_KEY = os.getenv("SHARED_DEDUPE_KEY", "").strip()
+BOT_INSTANCE = os.getenv("BOT_INSTANCE", "primary").strip().lower()
 RUN_ONCE = os.getenv("RUN_ONCE", "0").strip().lower() in {"1", "true", "yes"}
 CHECK_EVERY_SECONDS = int(os.getenv("CHECK_EVERY_SECONDS", "300"))
 REMINDER_MINUTES = 30
@@ -91,10 +93,14 @@ def load_state():
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             data.setdefault("last_signature", "")
+            if not isinstance(data.get("announced_deliveries"), dict):
+                data["announced_deliveries"] = {}
+            if not isinstance(data.get("announced_reminders"), dict):
+                data["announced_reminders"] = {}
             return data
     except (FileNotFoundError, json.JSONDecodeError):
         pass
-    return {"last_signature": ""}
+    return {"last_signature": "", "announced_deliveries": {}, "announced_reminders": {}}
 
 
 def save_state(state):
@@ -102,6 +108,19 @@ def save_state(state):
         json.dumps(state, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+def shared_dedupe_key(kind, location_key, chat_id, event_key):
+    if not SHARED_DEDUPE_KEY:
+        return None
+    payload = f"{kind}|{location_key}|{int(chat_id)}|{event_key}".encode("utf-8")
+    return hmac.new(SHARED_DEDUPE_KEY.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def _trim_dedupe_map(data, field, keep=5000):
+    values = data.setdefault(field, {})
+    if len(values) > keep:
+        data[field] = dict(list(values.items())[-keep:])
 
 
 def _new_subscriber_state():
@@ -533,16 +552,24 @@ async def _send_to_subscriber(chat_id, message, signature, photo_path=None, capt
     return "sent"
 
 
-async def broadcast_to_subscribers(message, signature, photo_path=None, caption="", only_pending=False, recipient_ids=None):
+async def broadcast_to_subscribers(message, signature, photo_path=None, caption="", only_pending=False, recipient_ids=None, shared_location_key=None):
     state = load_subscriber_state()
     subscribers = state["subscribers"] if recipient_ids is None else [cid for cid in recipient_ids if cid in state["subscribers"]]
     if not subscribers:
         logging.info("Немає підписників. Щоб отримувати графік, відкрийте бота й надішліть /start.")
-        return
+        return {"sent": 0, "skipped": 0, "failed": 0}
 
     logging.info("Перевіряю сповіщення для підписників: %s", len(subscribers))
     sent = skipped = failed = 0
     for chat_id in subscribers:
+        shared_key = (
+            shared_dedupe_key("alert", shared_location_key, chat_id, signature)
+            if shared_location_key else None
+        )
+        if shared_key and load_state().get("announced_deliveries", {}).get(shared_key) == signature:
+            skipped += 1
+            logging.info("Дублікат сповіщення пропущено для підписника.")
+            continue
         if only_pending:
             delivery = state.get("deliveries", {}).get(str(chat_id), {})
             if delivery.get("signature") != signature or delivery.get("text_sent"):
@@ -556,6 +583,11 @@ async def broadcast_to_subscribers(message, signature, photo_path=None, caption=
             skipped += 1
         else:
             failed += 1
+        if shared_key and result in {"sent", "already_sent"}:
+            shared_state = load_state()
+            shared_state.setdefault("announced_deliveries", {})[shared_key] = signature
+            _trim_dedupe_map(shared_state, "announced_deliveries")
+            save_state(shared_state)
         await asyncio.sleep(0.05)
     logging.info(
         "Telegram: надіслано %s; пропущено %s; помилок %s.",
@@ -563,9 +595,10 @@ async def broadcast_to_subscribers(message, signature, photo_path=None, caption=
         skipped,
         failed,
     )
+    return {"sent": sent, "skipped": skipped, "failed": failed}
 
 
-async def send_due_reminders(events, now=None, recipient_ids=None):
+async def send_due_reminders(events, now=None, recipient_ids=None, shared_location_key=None):
     now = now or datetime.now(TZ)
     all_subscribers = load_subscriber_state()["subscribers"]
     subscribers = all_subscribers if recipient_ids is None else [cid for cid in recipient_ids if cid in all_subscribers]
@@ -586,6 +619,12 @@ async def send_due_reminders(events, now=None, recipient_ids=None):
 
         for chat_id in subscribers:
             delivery_key = str(chat_id)
+            shared_key = (
+                shared_dedupe_key("reminder", shared_location_key, chat_id, reminder_key)
+                if shared_location_key else None
+            )
+            if shared_key and load_state().get("announced_reminders", {}).get(shared_key) == reminder_key:
+                continue
             state = load_subscriber_state()
             sent = state["reminders_sent"].get(delivery_key, [])
             if reminder_key in sent:
@@ -605,6 +644,11 @@ async def send_due_reminders(events, now=None, recipient_ids=None):
                 sent.append(reminder_key)
             state["reminders_sent"][delivery_key] = sent[-200:]
             save_subscriber_state(state)
+            if shared_key:
+                shared_state = load_state()
+                shared_state.setdefault("announced_reminders", {})[shared_key] = reminder_key
+                _trim_dedupe_map(shared_state, "announced_reminders")
+                save_state(shared_state)
             await asyncio.sleep(0.05)
 
 
@@ -1369,12 +1413,13 @@ async def check_location(town_name, street_name, recipient_ids):
         )
         if schedule_date == now.date() and removed_event is None:
             logging.info("На сьогодні більше немає актуальних відключень; застаріле повідомлення не надсилаю.")
-            await broadcast_to_subscribers("", previous_signature, only_pending=True, recipient_ids=recipient_ids)
+            await broadcast_to_subscribers("", previous_signature, only_pending=True, recipient_ids=recipient_ids, shared_location_key=location_key)
         elif had_active_schedule:
             await broadcast_to_subscribers(
                 format_cancellation_message(schedule_date, source_updated_at, removed_event),
                 f"{empty_signature}|cancelled",
                 recipient_ids=recipient_ids,
+                shared_location_key=location_key,
             )
             logging.info("Графік для цієї черги більше не має відключень; надіслав повідомлення про оновлення.")
         else:
@@ -1401,10 +1446,10 @@ async def check_location(town_name, street_name, recipient_ids):
             message = format_cancellation_message(
                 schedule_date, source_updated_at, removed_event
             )
-            await broadcast_to_subscribers(message, signature, recipient_ids=recipient_ids)
+            await broadcast_to_subscribers(message, signature, recipient_ids=recipient_ids, shared_location_key=location_key)
         else:
             logging.info("На сьогодні залишилися лише минулі інтервали; повторне застаріле сповіщення пропускаю.")
-            await broadcast_to_subscribers("", signature, only_pending=True, recipient_ids=recipient_ids)
+            await broadcast_to_subscribers("", signature, only_pending=True, recipient_ids=recipient_ids, shared_location_key=location_key)
         signatures[location_key] = signature
         save_state(state)
         return
@@ -1421,11 +1466,12 @@ async def check_location(town_name, street_name, recipient_ids):
         grids_shot,
         f"Графік ГПВ | {format_uk_date(schedule_date)}",
         recipient_ids=recipient_ids,
+        shared_location_key=location_key,
     )
 
     signatures[location_key] = signature
     save_state(state)
-    await send_due_reminders(upcoming, now=now, recipient_ids=recipient_ids)
+    await send_due_reminders(upcoming, now=now, recipient_ids=recipient_ids, shared_location_key=location_key)
 
 
 async def check_once():
@@ -1466,6 +1512,8 @@ async def schedule_check_loop():
 async def main():
     if not BOT_TOKEN:
         raise SystemExit("Заповни TELEGRAM_BOT_TOKEN.")
+    if BOT_INSTANCE == "secondary" and len(SHARED_DEDUPE_KEY) < 32:
+        raise SystemExit("Для другого бота спершу задай спільний ключ SHARED_DEDUPE_KEY довжиною від 32 символів.")
     if CHECK_EVERY_SECONDS <= 0:
         raise SystemExit("CHECK_EVERY_SECONDS має бути більшим за нуль.")
     _subscriber_fernet()
@@ -1486,5 +1534,6 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
