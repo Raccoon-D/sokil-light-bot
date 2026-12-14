@@ -96,14 +96,23 @@ class SubscriberTests(unittest.TestCase):
         self.assertIn("Тест успішний", send.call_args.args[1])
         self.assertNotIn(777888999, BOT.load_subscriber_state()["subscribers"])
 
-    def test_group_start_does_not_add_subscriber(self):
+    def test_group_start_subscribes_group(self):
         BOT.ensure_subscriber_state()
-        asyncio.run(
-            BOT.handle_telegram_update(
-                {"message": {"chat": {"id": -123456, "type": "group"}, "text": "/start"}}
+        with patch.object(BOT, "_reply_to_user", new_callable=AsyncMock) as reply:
+            asyncio.run(
+                BOT.handle_telegram_update(
+                    {
+                        "message": {
+                            "chat": {"id": -123456, "type": "group"},
+                            "text": "/start@EnergyBot",
+                        }
+                    }
+                )
             )
-        )
-        self.assertNotIn(-123456, BOT.load_subscriber_state()["subscribers"])
+        self.assertIn(-123456, BOT.load_subscriber_state()["subscribers"])
+        reply.assert_awaited_once()
+        self.assertEqual(reply.call_args.args[0], -123456)
+        self.assertIn("підключено", reply.call_args.args[1])
 
     def test_modern_message_includes_source_update_time(self):
         day = date(2026, 12, 3)
