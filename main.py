@@ -711,12 +711,32 @@ async def handle_telegram_update(update):
 
     message = update.get("message") or {}
     chat = message.get("chat") or {}
-    if chat.get("type") != "private":
-        return
-
     text = (message.get("text") or "").strip()
     chat_id = chat.get("id")
     if chat_id is None:
+        return
+
+    if chat.get("type") in {"group", "supergroup"}:
+        if not text.startswith("/"):
+            return
+        group_command = text.split()[0].split("@")[0].lower()
+        if group_command in {"/start", "/subscribe"}:
+            added = add_subscriber(chat_id)
+            answer = (
+                "✅ Цю групу підключено до сповіщень."
+                if added else "Ця група вже підписана на сповіщення."
+            )
+            await _reply_to_user(chat_id, answer)
+        elif group_command in {"/stop", "/unsubscribe"}:
+            removed = remove_subscriber(chat_id)
+            answer = (
+                "Сповіщення для цієї групи вимкнено."
+                if removed else "Ця група не була підписана."
+            )
+            await _reply_to_user(chat_id, answer)
+        return
+
+    if chat.get("type") != "private":
         return
 
     state = load_subscriber_state()
