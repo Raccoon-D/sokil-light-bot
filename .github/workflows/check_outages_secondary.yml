@@ -1,4 +1,4 @@
-name: Energy Bot Secondary
+name: Energy Bot Extra Check
 
 on:
   schedule:
@@ -19,7 +19,7 @@ jobs:
       - name: Check secondary bot secrets
         id: config
         env:
-          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN_2 }}
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           DEDUPE_KEY: ${{ secrets.SHARED_DEDUPE_KEY }}
         run: |
           if [ -n "$BOT_TOKEN" ] && [ "${#DEDUPE_KEY}" -ge 32 ]; then
@@ -56,15 +56,14 @@ jobs:
         if: steps.config.outputs.enabled == 'true'
         run: xvfb-run -a python main.py
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN_2 }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           SHARED_DEDUPE_KEY: ${{ secrets.SHARED_DEDUPE_KEY }}
-          SUBSCRIBERS_FILE: subscribers_secondary.enc
           BOT_INSTANCE: secondary
           PROXY_URL: ${{ secrets.PROXY_URL }}
           REMINDER_GRACE_SECONDS: "900"
           RUN_ONCE: "1"
 
-      - name: Save shared state and secondary subscribers
+      - name: Save shared state and subscribers
         if: always() && steps.config.outputs.enabled == 'true'
         run: |
           git config user.name "github-actions[bot]"
@@ -72,8 +71,8 @@ jobs:
           if [ -f state.json ]; then
             git add state.json
           fi
-          if [ -f subscribers_secondary.enc ]; then
-            git add subscribers_secondary.enc
+          if [ -f subscribers.enc ]; then
+            git add subscribers.enc
           fi
           if ! git diff --staged --quiet; then
             git commit -m "Update secondary bot state [skip ci]"
