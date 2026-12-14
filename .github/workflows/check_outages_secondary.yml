@@ -1,0 +1,65 @@
+name: Energy Bot Secondary
+
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: energy-bot-shared-state
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgtk-3-0 libdbus-glib-1-2 libnss3 \
+            libasound2t64 libatk-bridge2.0-0 libcups2 fonts-liberation
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Fetch Camoufox browser
+        run: camoufox fetch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run secondary bot
+        run: xvfb-run -a python main.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN_2 }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID_2 }}
+          SHARED_DEDUPE_KEY: ${{ secrets.SHARED_DEDUPE_KEY }}
+          SUBSCRIBERS_FILE: subscribers_secondary.enc
+          BOT_INSTANCE: secondary
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+          REMINDER_GRACE_SECONDS: "900"
+          RUN_ONCE: "1"
+
+      - name: Save shared state and secondary subscribers
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f state.json ]; then
+            git add state.json
+          fi
+          if [ -f subscribers_secondary.enc ]; then
+            git add subscribers_secondary.enc
+          fi
+          if ! git diff --staged --quiet; then
+            git commit -m "Update secondary bot state [skip ci]"
+            git push
+          fi
+
