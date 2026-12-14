@@ -110,6 +110,13 @@ def save_state(state):
     )
 
 
+def save_location_signature(location_key, signature):
+    state = load_state()
+    state.setdefault("last_signature_by_location", {})[location_key] = signature
+    state["last_signature"] = signature
+    save_state(state)
+
+
 def shared_dedupe_key(kind, location_key, chat_id, event_key):
     if not SHARED_DEDUPE_KEY:
         return None
@@ -1424,8 +1431,7 @@ async def check_location(town_name, street_name, recipient_ids):
             logging.info("Графік для цієї черги більше не має відключень; надіслав повідомлення про оновлення.")
         else:
             logging.info("Відключень у підтвердженому графіку немає.")
-        signatures[location_key] = empty_signature
-        save_state(state)
+        save_location_signature(location_key, empty_signature)
         return
 
     intervals_sig = ",".join(f"{s:%H:%M}-{e:%H:%M}" for s, e in events)
@@ -1450,8 +1456,7 @@ async def check_location(town_name, street_name, recipient_ids):
         else:
             logging.info("На сьогодні залишилися лише минулі інтервали; повторне застаріле сповіщення пропускаю.")
             await broadcast_to_subscribers("", signature, only_pending=True, recipient_ids=recipient_ids, shared_location_key=location_key)
-        signatures[location_key] = signature
-        save_state(state)
+        save_location_signature(location_key, signature)
         return
 
     msg = format_styled_message(
@@ -1469,8 +1474,7 @@ async def check_location(town_name, street_name, recipient_ids):
         shared_location_key=location_key,
     )
 
-    signatures[location_key] = signature
-    save_state(state)
+    save_location_signature(location_key, signature)
     await send_due_reminders(upcoming, now=now, recipient_ids=recipient_ids, shared_location_key=location_key)
 
 
