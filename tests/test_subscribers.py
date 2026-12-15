@@ -42,6 +42,48 @@ class SubscriberTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
+    def test_queued_run_skips_three_minutes_but_checks_after_one_hour(self):
+        now = datetime(2026, 12, 15, 10, 17, tzinfo=BOT.TZ)
+        with patch.object(BOT, "datetime") as clock, patch.object(BOT, "publish") as publish:
+            clock.now.return_value = now
+            self.assertTrue(asyncio.run(BOT.begin_check()))
+            BOT.save_location_signature("one", "today")
+            clock.now.return_value = now + timedelta(minutes=3)
+            self.assertFalse(asyncio.run(BOT.begin_check()))
+            clock.now.return_value = now + timedelta(hours=1)
+            self.assertTrue(asyncio.run(BOT.begin_check()))
+            self.assertEqual(publish.call_count, 2)
+            self.assertEqual(BOT.previous_schedule(BOT.load_state(), "one"), "today")
+            self.assertEqual(BOT.previous_schedule(BOT.load_state(), "two"), "")
+
+    def test_new_runner_respects_receipts_and_sends_changed_hours(self):
+        BOT.ensure_subscriber_state()
+        first = "2026-12-15|4.1|10:00-12:00"
+        changed = "2026-12-15|4.1|11:00-12:00"
+        with patch.object(BOT, "SHARED_DEDUPE_KEY", "k" * 32), patch.object(BOT, "telegram_send") as send:
+            for signature in (first, first, changed, changed):
+                asyncio.run(BOT.broadcast_to_subscribers("test", signature, shared_location_key="one"))
+                BOT.save_location_signature("one", signature)
+            self.assertEqual(send.call_count, 2)
+            BOT.add_subscriber(444555666)
+            asyncio.run(BOT.broadcast_to_subscribers("test", changed, shared_location_key="one"))
+            self.assertEqual(send.call_count, 3)
+            self.assertEqual(send.call_args.args[0], 444555666)
+
+    def test_no_outage_broadcast_if_state_cannot_be_saved(self):
+        BOT.ensure_subscriber_state()
+        BOT.save_state({"last_signature": ""})
+        with (
+            patch.object(BOT, "RUN_ONCE", True),
+            patch.object(BOT, "SYNC_STATE", True),
+            patch.object(BOT, "process_telegram_updates_once", new_callable=AsyncMock),
+            patch.object(BOT, "publish", side_effect=[None, RuntimeError("push failed")]),
+            patch.object(BOT, "check_once", new_callable=AsyncMock) as check,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "push failed"):
+                asyncio.run(BOT.main())
+            check.assert_not_awaited()
+
     def test_subscriber_state_is_encrypted_and_persistent(self):
         BOT.ensure_subscriber_state()
         encrypted = BOT.SUBSCRIBERS_FILE.read_bytes()
@@ -323,4 +365,3 @@ class SubscriberTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

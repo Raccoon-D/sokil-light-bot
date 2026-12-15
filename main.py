@@ -18,6 +18,8 @@ from camoufox_captcha import solve_captcha
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 
+from action_state import publish
+
 load_dotenv()
 
 SOURCE_URL = "https://energy.volyn.ua/spozhyvacham/perervy-u-elektropostachanni/hrafik-vidkliuchen/#gsc.tab=0"
@@ -35,7 +37,7 @@ PROXY_URL = os.getenv("PROXY_URL", "").strip() or None
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 SHARED_DEDUPE_KEY = os.getenv("SHARED_DEDUPE_KEY", "").strip()
-BOT_INSTANCE = os.getenv("BOT_INSTANCE", "primary").strip().lower()
+SYNC_STATE = os.getenv("BOT_SYNC_STATE") == "1"
 RUN_ONCE = os.getenv("RUN_ONCE", "0").strip().lower() in {"1", "true", "yes"}
 CHECK_EVERY_SECONDS = int(os.getenv("CHECK_EVERY_SECONDS", "300"))
 REMINDER_MINUTES = 30
@@ -98,16 +100,53 @@ def load_state():
             if not isinstance(data.get("announced_reminders"), dict):
                 data["announced_reminders"] = {}
             return data
-    except (FileNotFoundError, json.JSONDecodeError):
-        pass
+    except FileNotFoundError:
+        if SYNC_STATE:
+            raise
+    else:
+        raise ValueError("Invalid state.json")
     return {"last_signature": "", "announced_deliveries": {}, "announced_reminders": {}}
 
 
 def save_state(state):
-    STATE_FILE.write_text(
+    temp_file = STATE_FILE.with_suffix(".tmp")
+    temp_file.write_text(
         json.dumps(state, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    temp_file.replace(STATE_FILE)
+
+
+async def begin_check():
+    """The two schedules share one rolling hour, including late and queued jobs."""
+    state = load_state()
+    now = int(datetime.now(TZ).timestamp())
+    remaining = state.get("last_check_started_at", 0) + 3600 - now
+    if remaining > 0 and os.getenv("FORCE_CHECK") != "1":
+        # Absorb small differences in runner startup without missing a whole hour.
+        if remaining > 600:
+            logging.info("Повторну перевірку пропущено. До наступної ще %s с.", remaining)
+            return False
+        logging.info("До наступної перевірки залишилося %s с.", remaining)
+        await asyncio.sleep(remaining)
+    state["last_check_started_at"] = int(datetime.now(TZ).timestamp())
+    save_state(state)
+    # Confirm that GitHub can save the new state before sending any alerts.
+    publish()
+    return True
+
+
+def location_id(town, street):
+    address = f"{town.strip().casefold()}|{street.strip().casefold()}"
+    return hashlib.sha256(address.encode("utf-8")).hexdigest()[:20]
+
+
+def previous_schedule(state, location_key):
+    signatures = state.get("last_signature_by_location", {})
+    if signatures:
+        return signatures.get(location_key, "")
+    # Legacy single-address state belongs only to the original subscription.
+    return state.get("last_signature", "") if location_key == location_id("Сокіл", "Молодіжна") else ""
 
 
 def save_location_signature(location_key, signature):
@@ -1269,7 +1308,8 @@ async def fetch_site_data(town_name=None, street_name=None):
             and should_check_next_day(schedule_date, today, events, now)
         ):
             pending_cancellation = find_removed_nearest_event(
-                load_state().get("last_signature", ""), events, schedule_date, now
+                previous_schedule(load_state(), location_id(town_name, street_name)),
+                events, schedule_date, now
             )
             if pending_cancellation is None:
                 # The address submission navigates to a results page that has no date selector.
@@ -1420,9 +1460,8 @@ async def check_location(town_name, street_name, recipient_ids):
     logging.info("events_count=%s | future_events_count=%s", len(events), len(upcoming))
 
     state = load_state()
-    location_key = hashlib.sha256(f"{town_name.strip().casefold()}|{street_name.strip().casefold()}".encode("utf-8")).hexdigest()[:20]
-    signatures = state.setdefault("last_signature_by_location", {})
-    previous_signature = signatures.get(location_key, state.get("last_signature", ""))
+    location_key = location_id(town_name, street_name)
+    previous_signature = previous_schedule(state, location_key)
 
     if not events:
         if not has_filtered_target_context(text):
@@ -1510,18 +1549,19 @@ async def check_once():
     for (town, street), recipients in groups.items():
         try:
             await check_location(town, street, recipients)
-            data = load_subscriber_state()
-            stamp = datetime.now(TZ).strftime("%d.%m.%Y %H:%M") + " · перевірка виконана"
-            for chat_id in recipients:
-                data.setdefault("last_check", {})[str(chat_id)] = stamp
-            save_subscriber_state(data)
+            result = "перевірка виконана"
         except Exception as e:
             logging.error("Перевірка адреси %s, %s завершилася помилкою (%s).", town, street, type(e).__name__)
-            data = load_subscriber_state()
-            stamp = datetime.now(TZ).strftime("%d.%m.%Y %H:%M") + " · помилка перевірки"
-            for chat_id in recipients:
+            result = "помилка перевірки"
+        data = load_subscriber_state()
+        stamp = datetime.now(TZ).strftime("%d.%m.%Y %H:%M") + " · " + result
+        for chat_id in recipients:
+            if chat_id in data["subscribers"]:
                 data.setdefault("last_check", {})[str(chat_id)] = stamp
-            save_subscriber_state(data)
+        save_subscriber_state(data)
+        # Don't risk losing delivery receipts while waiting for another address.
+        if SYNC_STATE:
+            publish()
 
 
 async def schedule_check_loop():
@@ -1536,17 +1576,25 @@ async def schedule_check_loop():
 async def main():
     if not BOT_TOKEN:
         raise SystemExit("Заповни TELEGRAM_BOT_TOKEN.")
-    if BOT_INSTANCE == "secondary" and len(SHARED_DEDUPE_KEY) < 32:
-        raise SystemExit("Для другого бота спершу задай спільний ключ SHARED_DEDUPE_KEY довжиною від 32 символів.")
+    if SYNC_STATE and not SUBSCRIBERS_FILE.is_file():
+        raise SystemExit("Немає файлу підписок. Перевірку зупинено.")
     if CHECK_EVERY_SECONDS <= 0:
         raise SystemExit("CHECK_EVERY_SECONDS має бути більшим за нуль.")
     _subscriber_fernet()
     ensure_subscriber_state()
     if RUN_ONCE:
+        if SYNC_STATE:
+            load_state()
+            load_subscriber_state()
         try:
             await process_telegram_updates_once(timeout=0)
         except Exception as e:
             logging.warning("Не вдалося прочитати підписки (%s).", type(e).__name__)
+        if SYNC_STATE:
+            # Persist command offsets even if a schedule check isn't due yet.
+            publish()
+            if not await begin_check():
+                return
         try:
             await check_once()
         except Exception as e:
@@ -1558,6 +1606,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-
-
