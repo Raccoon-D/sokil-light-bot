@@ -56,6 +56,39 @@ class SubscriberTests(unittest.TestCase):
             self.assertEqual(BOT.previous_schedule(BOT.load_state(), "one"), "today")
             self.assertEqual(BOT.previous_schedule(BOT.load_state(), "two"), "")
 
+    def test_lightweight_run_saves_commands_without_changing_the_check_time(self):
+        BOT.ensure_subscriber_state()
+        BOT.save_state({"last_check_started_at": 123456})
+        with (
+            patch.object(BOT, "RUN_ONCE", True),
+            patch.object(BOT, "SYNC_STATE", True),
+            patch.object(BOT, "COMMANDS_ONLY", True),
+            patch.object(BOT, "process_telegram_updates_once", new_callable=AsyncMock) as commands,
+            patch.object(BOT, "publish") as publish,
+            patch.object(BOT, "begin_check", new_callable=AsyncMock) as begin,
+            patch.object(BOT, "check_once", new_callable=AsyncMock) as check,
+        ):
+            asyncio.run(BOT.main())
+        commands.assert_awaited_once_with(timeout=0)
+        publish.assert_called_once_with()
+        begin.assert_not_awaited()
+        check.assert_not_awaited()
+        self.assertEqual(BOT.load_state()["last_check_started_at"], 123456)
+
+    def test_preparing_browser_early_still_waits_one_hour(self):
+        start = datetime(2026, 12, 15, 10, 3, tzinfo=BOT.TZ)
+        BOT.save_state({"last_check_started_at": int(start.timestamp())})
+        with (
+            patch.object(BOT, "datetime") as clock,
+            patch.object(BOT, "publish") as publish,
+            patch.object(BOT.asyncio, "sleep", new_callable=AsyncMock) as wait,
+        ):
+            clock.now.side_effect = [start + timedelta(minutes=55), start + timedelta(hours=1)]
+            self.assertTrue(asyncio.run(BOT.begin_check()))
+        wait.assert_awaited_once_with(300)
+        publish.assert_called_once_with()
+        self.assertEqual(BOT.load_state()["last_check_started_at"], int(start.timestamp()) + 3600)
+
     def test_new_runner_respects_receipts_and_sends_changed_hours(self):
         BOT.ensure_subscriber_state()
         first = "2026-12-15|4.1|10:00-12:00"

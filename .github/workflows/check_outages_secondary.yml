@@ -2,7 +2,7 @@ name: Energy Bot Extra Check
 
 on:
   schedule:
-    - cron: "17 1-23/2 * * *"
+    - cron: "9 * * * *"
   workflow_dispatch:
     inputs:
       force_check:

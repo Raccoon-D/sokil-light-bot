@@ -13,14 +13,17 @@ from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
-from camoufox import AsyncCamoufox
-from camoufox_captcha import solve_captcha
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 
-from action_state import publish
+from action_state import PREPARE_AHEAD, publish, seconds_until_check
 
 load_dotenv()
+
+COMMANDS_ONLY = os.getenv("BOT_COMMANDS_ONLY") == "1"
+if not COMMANDS_ONLY:
+    from camoufox import AsyncCamoufox
+    from camoufox_captcha import solve_captcha
 
 SOURCE_URL = "https://energy.volyn.ua/spozhyvacham/perervy-u-elektropostachanni/hrafik-vidkliuchen/#gsc.tab=0"
 QUEUE = "4.1"
@@ -118,13 +121,13 @@ def save_state(state):
 
 
 async def begin_check():
-    """The two schedules share one rolling hour, including late and queued jobs."""
+    """All schedules share one rolling hour, including late and queued jobs."""
     state = load_state()
     now = int(datetime.now(TZ).timestamp())
-    remaining = state.get("last_check_started_at", 0) + 3600 - now
-    if remaining > 0 and os.getenv("FORCE_CHECK") != "1":
+    remaining = seconds_until_check(state, now)
+    if remaining > 0:
         # Absorb small differences in runner startup without missing a whole hour.
-        if remaining > 600:
+        if remaining > PREPARE_AHEAD:
             logging.info("Повторну перевірку пропущено. До наступної ще %s с.", remaining)
             return False
         logging.info("До наступної перевірки залишилося %s с.", remaining)
@@ -1574,6 +1577,8 @@ async def schedule_check_loop():
 
 
 async def main():
+    if COMMANDS_ONLY and not (SYNC_STATE and RUN_ONCE):
+        raise SystemExit("Commands-only mode requires a single synchronized run.")
     if not BOT_TOKEN:
         raise SystemExit("Заповни TELEGRAM_BOT_TOKEN.")
     if SYNC_STATE and not SUBSCRIBERS_FILE.is_file():
@@ -1593,6 +1598,9 @@ async def main():
         if SYNC_STATE:
             # Persist command offsets even if a schedule check isn't due yet.
             publish()
+            if COMMANDS_ONLY:
+                logging.info("Команди Telegram оброблено. Час перевірки графіка ще не настав.")
+                return
             if not await begin_check():
                 return
         try:
