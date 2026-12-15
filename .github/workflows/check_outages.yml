@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       force_check:
-        description: "Перевірити зараз, навіть якщо минуло менше години"
+        description: "Перевірити зараз, навіть якщо минуло менше 15 хвилин"
         type: boolean
         default: false
   workflow_call:

@@ -142,7 +142,7 @@ class SubscriberTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def test_queued_run_skips_three_minutes_but_checks_after_one_hour(self):
+    def test_queued_run_skips_three_minutes_but_checks_after_fifteen_minutes(self):
         now = datetime(2026, 12, 15, 10, 17, tzinfo=BOT.TZ)
         with patch.object(BOT, "datetime") as clock, patch.object(BOT, "publish") as publish:
             clock.now.return_value = now
@@ -150,7 +150,7 @@ class SubscriberTests(unittest.TestCase):
             BOT.save_location_signature("one", "today")
             clock.now.return_value = now + timedelta(minutes=3)
             self.assertFalse(asyncio.run(BOT.begin_check()))
-            clock.now.return_value = now + timedelta(hours=1)
+            clock.now.return_value = now + timedelta(minutes=15)
             self.assertTrue(asyncio.run(BOT.begin_check()))
             self.assertEqual(publish.call_count, 2)
             self.assertEqual(BOT.previous_schedule(BOT.load_state(), "one"), "today")
@@ -175,7 +175,7 @@ class SubscriberTests(unittest.TestCase):
         check.assert_not_awaited()
         self.assertEqual(BOT.load_state()["last_check_started_at"], 123456)
 
-    def test_preparing_browser_early_still_waits_one_hour(self):
+    def test_preparing_browser_early_still_waits_for_interval(self):
         start = datetime(2026, 12, 15, 10, 3, tzinfo=BOT.TZ)
         BOT.save_state({"last_check_started_at": int(start.timestamp())})
         with (
@@ -183,11 +183,29 @@ class SubscriberTests(unittest.TestCase):
             patch.object(BOT, "publish") as publish,
             patch.object(BOT.asyncio, "sleep", new_callable=AsyncMock) as wait,
         ):
-            clock.now.side_effect = [start + timedelta(minutes=55), start + timedelta(hours=1)]
+            clock.now.side_effect = [start + timedelta(minutes=14), start + timedelta(minutes=15)]
             self.assertTrue(asyncio.run(BOT.begin_check()))
-        wait.assert_awaited_once_with(300)
+        wait.assert_awaited_once_with(60)
         publish.assert_called_once_with()
-        self.assertEqual(BOT.load_state()["last_check_started_at"], int(start.timestamp()) + 3600)
+        self.assertEqual(BOT.load_state()["last_check_started_at"], int(start.timestamp()) + 900)
+
+    def test_return_to_same_street_with_identical_hours_only_sends_once_per_change(self):
+        BOT.ensure_subscriber_state()
+        day = datetime.now(BOT.TZ).date() + timedelta(days=1)
+        groups = BOT.profiles.rows(f"Район | Луцьк | Перша | 1 | 1.1 | {day} | 08:30-10:30\n",
+                                   "Луцьк", "Перша", day)
+        self.assertIn("1.1", groups)
+        with (
+            patch.object(BOT, "SHARED_DEDUPE_KEY", "k" * 32),
+            patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=[(day, groups, "now")])),
+            patch.object(BOT, "telegram_send") as send,
+        ):
+            for street, expected in [("Перша", 1), ("Друга", 2), ("Перша", 3), ("Перша", 3)]:
+                BOT.set_subscriber_location(10, "Луцьк", street, "1.1")
+                asyncio.run(BOT.check_once(pending_only=True))
+                self.assertEqual(send.call_count, expected)
+                self.assertEqual(send.call_args.args[0], 10)
+                self.assertIn(street, send.call_args.args[1])
 
     def test_new_runner_respects_receipts_and_sends_changed_hours(self):
         BOT.ensure_subscriber_state()
