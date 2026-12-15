@@ -2,24 +2,45 @@ name: Energy Bot
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
-  workflow_dispatch: {}
+    - cron: "17 0-23/2 * * *"
+  workflow_dispatch:
+    inputs:
+      force_check:
+        description: "Перевірити зараз, навіть якщо минуло менше години"
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      force_check:
+        type: boolean
+        default: false
 
+# Both schedules acquire the same lock here. Keep only the newest pending run.
 concurrency:
   group: energy-bot-shared-state
-  queue: max
   cancel-in-progress: false
 
 jobs:
   run-bot:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     permissions:
       contents: write
     steps:
+      # A queued event's SHA can predate the preceding run's delivery receipts.
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
+      - name: Configure shared state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git ls-files --error-unmatch state.json subscribers.enc
 
       - name: Install system dependencies
         run: |
@@ -43,22 +64,6 @@ jobs:
           SHARED_DEDUPE_KEY: ${{ secrets.SHARED_DEDUPE_KEY }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
           REMINDER_GRACE_SECONDS: "900"
+          BOT_SYNC_STATE: "1"
+          FORCE_CHECK: ${{ github.event_name == 'workflow_dispatch' && inputs.force_check && '1' || '0' }}
           RUN_ONCE: "1"
-
-      - name: Save state if updated
-        if: always()
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -f state.json ]; then
-            git add state.json
-          fi
-          if [ -f subscribers.enc ]; then
-            git add subscribers.enc
-          fi
-          if ! git diff --staged --quiet; then
-            git commit -m "Update bot state [skip ci]"
-            git push
-          fi
-
-
