@@ -1,6 +1,3 @@
+-r requirements-telegram.txt
 camoufox[geoip]
 camoufox-captcha
-python-dotenv
-requests
-cryptography
-

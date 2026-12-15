@@ -2,7 +2,7 @@ name: Energy Bot
 
 on:
   schedule:
-    - cron: "17 0-23/2 * * *"
+    - cron: "3 * * * *"
   workflow_dispatch:
     inputs:
       force_check:
@@ -15,7 +15,7 @@ on:
         type: boolean
         default: false
 
-# Both schedules acquire the same lock here. Keep only the newest pending run.
+# All ten schedules acquire the same lock here. Keep only the newest pending run.
 concurrency:
   group: energy-bot-shared-state
   cancel-in-progress: false
@@ -27,6 +27,8 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: write
+    env:
+      FORCE_CHECK: ${{ github.event_name == 'workflow_dispatch' && inputs.force_check && '1' || '0' }}
     steps:
       # A queued event's SHA can predate the preceding run's delivery receipts.
       - uses: actions/checkout@v4
@@ -42,22 +44,38 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git ls-files --error-unmatch state.json subscribers.enc
 
+      - name: Decide whether to prepare the browser
+        id: plan
+        run: python action_state.py
+
       - name: Install system dependencies
+        if: steps.plan.outputs.mode == 'full'
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb libgtk-3-0 libdbus-glib-1-2 libnss3 \
             libasound2t64 libatk-bridge2.0-0 libcups2 fonts-liberation
 
       - name: Install Python dependencies
-        run: pip install -r requirements.txt
+        run: |
+          if [ "${{ steps.plan.outputs.mode }}" = full ]; then
+            python -m pip install -r requirements.txt
+          else
+            python -m pip install -r requirements-telegram.txt
+          fi
 
       - name: Fetch Camoufox browser
+        if: steps.plan.outputs.mode == 'full'
         run: camoufox fetch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run bot
-        run: xvfb-run -a python main.py
+        run: |
+          case "${{ steps.plan.outputs.mode }}" in
+            full) xvfb-run -a python main.py ;;
+            commands) BOT_COMMANDS_ONLY=1 python main.py ;;
+            *) echo "Unexpected check mode" >&2; exit 1 ;;
+          esac
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -65,5 +83,4 @@ jobs:
           PROXY_URL: ${{ secrets.PROXY_URL }}
           REMINDER_GRACE_SECONDS: "900"
           BOT_SYNC_STATE: "1"
-          FORCE_CHECK: ${{ github.event_name == 'workflow_dispatch' && inputs.force_check && '1' || '0' }}
           RUN_ONCE: "1"

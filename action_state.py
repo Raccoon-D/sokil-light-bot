@@ -1,5 +1,6 @@
-"""Persistence for the two serialized Actions jobs. No Telegram credentials needed."""
+"""Plan serialized Actions runs and save their shared state without Telegram credentials."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -7,6 +8,22 @@ import time
 
 
 STATE_PATHS = ("state.json", "subscribers.enc")
+CHECK_INTERVAL = 60 * 60
+# If the next slot is close, prepare the browser and wait out the remainder.
+PREPARE_AHEAD = 6 * 60
+
+
+def seconds_until_check(state, now):
+    if os.getenv("FORCE_CHECK") == "1":
+        return 0
+    last = state.get("last_check_started_at")
+    return 0 if last is None else max(0, last + CHECK_INTERVAL - now)
+
+
+def plan_run(state, now):
+    if seconds_until_check(state, now) > PREPARE_AHEAD:
+        return "commands"
+    return "full"
 
 
 class StateConflict(RuntimeError):
@@ -44,3 +61,11 @@ def publish():
         _git("rebase", "--onto", tip, base)
         base = tip
     raise StateConflict("Failed to publish the bot state after three attempts")
+
+
+if __name__ == "__main__":
+    state = json.loads(Path("state.json").read_text(encoding="utf-8"))
+    mode = plan_run(state, int(time.time()))
+    print(f"Bot run mode: {mode}")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        print(f"mode={mode}", file=output)

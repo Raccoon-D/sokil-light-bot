@@ -1,0 +1,21 @@
+name: Energy Bot Backup 07
+
+on:
+  schedule:
+    - cron: "39 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_check:
+        description: "Перевірити зараз, навіть якщо минуло менше години"
+        type: boolean
+        default: false
+
+jobs:
+  extra-check:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/check_outages.yml
+    with:
+      force_check: ${{ inputs.force_check || false }}
+    secrets: inherit
