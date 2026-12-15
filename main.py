@@ -14,6 +14,9 @@ from zoneinfo import ZoneInfo
 
 import requests
 import profiles
+from schedule_images import ScheduleDays
+from tempfile import TemporaryDirectory
+from io import BytesIO
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 
@@ -521,11 +524,12 @@ def telegram_answer_callback(callback_id):
 
 def telegram_send_photo(chat_id, photo_path, caption=""):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
-    with open(photo_path, "rb") as f:
+    memory = isinstance(photo_path, bytes)
+    with (BytesIO(photo_path) if memory else open(photo_path, "rb")) as f:
         r = requests.post(
             url,
             data={"chat_id": chat_id, "caption": caption[:1000]},
-            files={"photo": f},
+            files={"photo": ("schedule.png", f, "image/png")},
             timeout=30,
         )
     r.raise_for_status()
@@ -572,7 +576,8 @@ def _is_unreachable_chat_error(error):
 
 
 async def _send_to_subscriber(chat_id, message, signature, photo_path=None, caption=""):
-    has_photo = photo_path is not None and photo_path.exists() and len(message) <= 950
+    has_photo = (bool(photo_path) if isinstance(photo_path, bytes) else
+                 photo_path is not None and photo_path.exists()) and len(message) <= 950
     state = load_subscriber_state()
     delivery_key = str(chat_id)
     delivery = state["deliveries"].get(delivery_key, {})
@@ -596,8 +601,15 @@ async def _send_to_subscriber(chat_id, message, signature, photo_path=None, capt
 
     try:
         if has_photo:
-            await asyncio.to_thread(telegram_send_photo, chat_id, photo_path, message)
-            delivery["photo_sent"] = True
+            try:
+                await asyncio.to_thread(telegram_send_photo, chat_id, photo_path, message)
+                delivery["photo_sent"] = True
+            except Exception as exc:
+                # A timeout may mean the photo already arrived. Only retry definitive rejections.
+                if getattr(getattr(exc, "response", None), "status_code", None) not in (400, 413):
+                    raise
+                logging.warning("Telegram відхилив фото, надсилаю текст.")
+                await asyncio.to_thread(telegram_send, chat_id, message)
         else:
             await asyncio.to_thread(telegram_send, chat_id, message)
             delivery["photo_sent"] = True
@@ -1118,7 +1130,7 @@ async def _safe_clipped_shot(page, out_path, box):
     await page.screenshot(path=str(out_path), full_page=False)
 
 
-async def capture_first_screenshot(page):
+async def capture_first_screenshot(page, out_path=SHOT_GRIDS_FILE):
     await page.evaluate(
         """() => {
             ['header', 'nav', '.navbar', '.header', 'footer', '.footer', '.modal', '.accessibility-modal', '[class*="cookie" i]', '[id*="cookie" i]']
@@ -1151,8 +1163,15 @@ async def capture_first_screenshot(page):
             };
         }"""
     )
-    await _safe_clipped_shot(page, SHOT_GRIDS_FILE, grid_box)
-    return SHOT_GRIDS_FILE
+    await _safe_clipped_shot(page, out_path, grid_box)
+    return out_path
+
+
+async def capture_address_image(page):
+    # Copy before navigating to another date or opening another subscriber's address.
+    with TemporaryDirectory() as folder:
+        path = await capture_first_screenshot(page, Path(folder) / "address.png")
+        return path.read_bytes()
 
 
 def upcoming_events(events, now=None):
@@ -1248,7 +1267,7 @@ async def launch_browser_context(kwargs, proxy_cfg):
         return browser, await browser.__aenter__()
 
 
-async def fetch_site_data(town_name=None, street_name=None, *, personal=False):
+async def fetch_site_data(town_name=None, street_name=None, *, personal=False, queue_images=None):
     town_name = town_name or TOWN_NAME
     street_name = street_name or STREET_NAME
     today = datetime.now(TZ).date()
@@ -1318,17 +1337,24 @@ async def fetch_site_data(town_name=None, street_name=None, *, personal=False):
         if personal:
             # Use the same public form and browser for all queues on this street.
             # The table date is authoritative even if the general page shows tomorrow.
-            days = []
+            days = ScheduleDays()
+
+            async def record(day, rows, text):
+                # Sometimes the header already shows tomorrow above today's filtered table.
+                capture = capture_address_image if extract_schedule_date(text, day) == day else None
+                await days.record(page, day, rows, extract_update_stamp(text), queue_images,
+                                  selected_events, capture)
+
             if selected_frame is not None:
                 day = selected_schedule_date or schedule_date
                 rows = profiles.rows(full_text, town_name, street_name, day)
                 if rows:
-                    days.append((day, rows, extract_update_stamp(full_text)))
+                    await record(day, rows, full_text)
                 if day == today:
                     future = await fetch_address_schedule_for_date(page, tomorrow, town_name, street_name)
                     rows = profiles.rows(future or "", town_name, street_name, tomorrow)
                     if rows:
-                        days.append((tomorrow, rows, extract_update_stamp(future)))
+                        await record(tomorrow, rows, future)
             return days
 
         queue_for_address = extract_queue_for_address(full_text, town_name, street_name)
@@ -1523,7 +1549,7 @@ async def choice_notice(recipients, message):
             await _reply_to_user(chat_id, message, with_menu=True)
 
 
-async def check_location(town_name, street_name, recipient_ids, selected_queue=None, cache=None):
+async def check_location(town_name, street_name, recipient_ids, selected_queue=None, cache=None, image_plan=None):
     location_key = location_id(town_name, street_name, selected_queue)
     previous_signature = previous_schedule(load_state(), location_key)
     logging.info("Перевіряю графік для групи підписників.")
@@ -1532,10 +1558,14 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
         key = ("Луцьк", profiles.QUEUE_STREETS[selected_queue]) if queue_only else (town_name, street_name)
         if cache is None:
             cache = {}
-        if key not in cache:
-            cache[key] = await fetch_site_data(*key, personal=True)
+        cache_key = (key, queue_only)
+        if cache_key not in cache:
+            options = {}
+            if queue_only:
+                options["queue_images"] = (image_plan or {}).get(key[1], {selected_queue})
+            cache[cache_key] = await fetch_site_data(*key, personal=True, **options)
         now = datetime.now(TZ)
-        days = cache[key]
+        days = cache[cache_key]
         chosen = pick_schedule(days, selected_queue, previous_signature, now)
         if not chosen:
             if queue_only:
@@ -1551,7 +1581,8 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
             return "немає даних"
         schedule_date, events, source_updated_at = chosen
         current_queue = selected_queue
-        grids_shot = None
+        image_key = (schedule_date, selected_queue if queue_only else None)
+        grids_shot = getattr(days, "images", {}).get(image_key)
     else:
         text, grids_shot, schedule_date = await fetch_site_data(town_name, street_name)
         if not text.strip() or any(k in text for k in ("Триває перевірка безпеки", "Трохи зачекайте",
@@ -1658,10 +1689,14 @@ async def check_once(pending_only=False):
         if pending_only and (not route[2] or str(chat_id) not in state.get("pending_choices", {})):
             continue
         groups.setdefault(route, []).append(chat_id)
+    image_plan = {}
+    for town, street, queue in groups:
+        if not town and not street and queue:
+            image_plan.setdefault(profiles.QUEUE_STREETS[queue], set()).add(queue)
     for route, recipients in groups.items():
         town, street, queue = route
         try:
-            result = await check_location(town, street, recipients, queue, cache) or "перевірка виконана"
+            result = await check_location(town, street, recipients, queue, cache, image_plan) or "перевірка виконана"
         except Exception as e:
             logging.error("Не вдалося перевірити графік (%s).", type(e).__name__)
             result = "помилка перевірки"
