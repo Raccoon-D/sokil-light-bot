@@ -48,6 +48,74 @@ class SubscriberTests(unittest.TestCase):
             self.assertFalse(BOT.should_check_next_day(day, day, slots, later))
             self.assertIsNone(BOT.find_removed_nearest_event("2026-12-15|4.1|22:30-24:00", slots, day, later))
 
+    def test_personal_images_are_separate_by_mode_queue_and_day(self):
+        BOT.ensure_subscriber_state()
+        day = datetime.now(BOT.TZ).date() + timedelta(days=1)
+        rows = {"4.1": ["11:00-12:00"], "4.2": ["22:30-24:00"]}
+        street = BOT.profiles.QUEUE_STREETS["4.2"]
+        BOT.set_subscriber_location(10, "Луцьк", street, "4.2")
+        BOT.set_subscriber_location(20, "", "", "4.2")
+        BOT.set_subscriber_location(30, "", "", "4.1")
+
+        async def fetch(town, name, *, personal, queue_images=None):
+            days = BOT.ScheduleDays()
+            days.append((day, rows, "now"))
+            if queue_images:
+                self.assertEqual(queue_images, {"4.1", "4.2"})
+                for q in queue_images:
+                    days.images[day, q] = q.encode()
+            else:
+                days.images[day, None] = b"full"
+                days.images[day - timedelta(days=1), None] = b"wrong day"
+            return days
+
+        with (patch.object(BOT, "fetch_site_data", new=AsyncMock(side_effect=fetch)) as lookup,
+              patch.object(BOT, "telegram_send_photo") as send):
+            asyncio.run(BOT.check_once(pending_only=True))
+            self.assertEqual(lookup.await_count, 2)
+            self.assertEqual({c.args[0]: c.args[1] for c in send.call_args_list},
+                             {10: b"full", 20: b"4.2", 30: b"4.1"})
+            for call in send.call_args_list:
+                self.assertEqual(street in call.args[2], call.args[0] == 10)
+
+    def test_queue_screenshot_contains_only_requested_hours_and_no_lookup_address(self):
+        from unittest.mock import MagicMock
+        day = date(2026, 12, 16)
+        view, page = MagicMock(), MagicMock()
+        page.context.new_page = AsyncMock(return_value=view)
+        view.set_content = AsyncMock()
+        view.locator.return_value.screenshot = AsyncMock(return_value=b"queue")
+        view.close = AsyncMock()
+        capture = AsyncMock()
+        days = BOT.ScheduleDays()
+        rows = {"4.1": ["11:00-12:00"], "4.2": ["06:00-08:30", "22:30-24:00"]}
+        asyncio.run(days.record(page, day, rows, "now", {"4.2"}, BOT.selected_events, capture))
+        markup = view.set_content.await_args.args[0]
+        for match in ("16.12.2026", "Черга 4.2", "22:30–24:00", "06:00–08:30"):
+            self.assertIn(match, markup)
+        for wrong in ("Рівненська", "11:00", "Черга 4.1"):
+            self.assertNotIn(wrong, markup)
+        capture.assert_not_awaited()
+        self.assertEqual(days.images, {(day, "4.2"): b"queue"})
+        view.close.assert_awaited_once()
+
+    def test_failed_capture_keeps_data_and_rejected_image_falls_back_to_text(self):
+        day = date(2026, 12, 16)
+        days = BOT.ScheduleDays()
+        rows = {"4.2": ["22:30-24:00"]}
+        asyncio.run(days.record(None, day, rows, "now", None, BOT.selected_events,
+                                AsyncMock(side_effect=TimeoutError())))
+        self.assertEqual(days, [(day, rows, "now")])
+        self.assertFalse(days.images)
+        BOT.ensure_subscriber_state()
+        error = ValueError()
+        error.response = types.SimpleNamespace(status_code=400)
+        with (patch.object(BOT, "telegram_send_photo", side_effect=error),
+              patch.object(BOT, "telegram_send") as send):
+            for _ in range(2):
+                asyncio.run(BOT._send_to_subscriber(111222333, "schedule", "sig", b"photo"))
+            send.assert_called_once_with(111222333, "schedule")
+
     def test_queue_only_forms_and_private_delivery(self):
         import base64
         import json
