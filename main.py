@@ -1163,7 +1163,7 @@ async def collect_page_text(page):
             rows_text = await frame.evaluate(
                 """() => {
                     const rows = Array.from(document.querySelectorAll('tr'))
-                        .map(r => Array.from(r.querySelectorAll('th, td')).map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean).join(' | '))
+                        .map(r => Array.from(r.querySelectorAll('th, td')).map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim()).join(' | '))
                         .filter(Boolean).join('\\n');
                     return (rows + '\\n' + (document.body ? document.body.innerText : '')).trim();
                 }"""
@@ -1240,7 +1240,7 @@ async def launch_browser_context(kwargs, proxy_cfg):
         return browser, await browser.__aenter__()
 
 
-async def fetch_site_data(town_name=None, street_name=None):
+async def fetch_site_data(town_name=None, street_name=None, *, personal=False):
     town_name = town_name or TOWN_NAME
     street_name = street_name or STREET_NAME
     today = datetime.now(TZ).date()
@@ -1307,6 +1307,22 @@ async def fetch_site_data(town_name=None, street_name=None):
         schedule_date = extract_schedule_date(
             full_text, selected_schedule_date or today
         )
+        if personal:
+            # Use the same public form and browser for all queues on this street.
+            # The table date is authoritative even if the general page shows tomorrow.
+            days = []
+            if selected_frame is not None:
+                day = selected_schedule_date or schedule_date
+                rows = profiles.rows(full_text, town_name, street_name, day)
+                if rows:
+                    days.append((day, rows, extract_update_stamp(full_text)))
+                if day == today:
+                    future = await fetch_address_schedule_for_date(page, tomorrow, town_name, street_name)
+                    rows = profiles.rows(future or "", town_name, street_name, tomorrow)
+                    if rows:
+                        days.append((tomorrow, rows, extract_update_stamp(future)))
+            return days
+
         queue_for_address = extract_queue_for_address(full_text, town_name, street_name)
         events = extract_events(full_text, schedule_date, queue_for_address)
         now = datetime.now(TZ)
@@ -1504,9 +1520,7 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
         if cache is None:
             cache = {}
         if key not in cache:
-            cache[key] = await asyncio.to_thread(
-                profiles.load_days, SOURCE_URL, town_name, street_name, datetime.now(TZ).date()
-            )
+            cache[key] = await fetch_site_data(town_name, street_name, personal=True)
         now = datetime.now(TZ)
         days = cache[key]
         chosen = pick_schedule(days, selected_queue, previous_signature, now)
@@ -1671,14 +1685,22 @@ async def main():
         if SYNC_STATE:
             load_state()
             load_subscriber_state()
-        await poll_before_check()
+        stage = os.getenv("BOT_STAGE", "")
+        if stage not in {"full", "pending"}:
+            await poll_before_check()
         if SYNC_STATE:
             if COMMANDS_ONLY:
-                if load_subscriber_state().get("pending_choices"):
-                    await check_once(pending_only=True)
-                logging.info("Команди Telegram оброблено. Час перевірки графіка ще не настав.")
+                pending = bool(load_subscriber_state().get("pending_choices"))
+                if stage == "inbox":
+                    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                        print(f"pending={int(pending)}", file=output)
+                return
+            if stage == "pending":
+                await check_once(pending_only=True)
                 return
             if not await begin_check():
+                if load_subscriber_state().get("pending_choices"):
+                    await check_once(pending_only=True)
                 return
         try:
             await check_once()

@@ -1,12 +1,8 @@
 """Input validation and address-specific rows for personal outage schedules."""
 import base64
-from datetime import timedelta
-import html
 import json
 import re
 import unicodedata
-
-import requests
 
 
 APP = "https://my-light-volyn.loosecedar128.chatgpt.site/?via=keyboard"
@@ -74,45 +70,13 @@ def norm(value):
     return " ".join(value.casefold().replace("’", "'").replace("ʼ", "'").split())
 
 
-def rows(page, town, street, day):
+def rows(text, town, street, day):
+    """Read just the seven fields of each result. Ignore the page's free text."""
     result = {}
-    for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", page, re.S | re.I):
-        cols = [" ".join(html.unescape(re.sub("<[^>]*>", " ", c)).split())
-                for c in re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S | re.I)]
-        if len(cols) < 7 or (norm(cols[1]), norm(cols[2])) != (norm(town), norm(street)):
+    for row in text.splitlines():
+        cols = [part.strip() for part in row.split("|")]
+        if len(cols) != 7 or (norm(cols[1]), norm(cols[2])) != (norm(town), norm(street)):
             continue
         if cols[4] in QUEUES and cols[5] in (day.isoformat(), day.strftime("%d.%m.%Y")):
             result.setdefault(cols[4], []).append(cols[6])
     return result
-
-
-def load_days(source, town, street, today):
-    """Submit the public search form, keeping the same session for both dates."""
-    results = []
-    source = source.split("#")[0]
-    with requests.Session() as client:
-        home = client.get(source, timeout=15)
-        home.raise_for_status()
-        select = re.search(r"<select\b[^>]*formGpvDate[^>]*>(.*?)</select>", home.text, re.I | re.S)
-        if not select:
-            raise ValueError("No schedule selector")
-        dates = re.findall(r"""value=["'](\d{4}-\d\d-\d\d)["']""", select[1])
-        for day in [today, today + timedelta(days=1)]:
-            if day.isoformat() not in dates:
-                continue
-            try:
-                response = client.post(source + "pagephp.php", timeout=15,
-                    headers={"Referer": source},
-                    data={"formGpvDate": day.isoformat(), "formCity": town, "formStreet": street,
-                          "searchForm": "searchFromForm"})
-                response.raise_for_status()
-                page = response.content.decode("utf-8")
-            except (requests.RequestException, UnicodeDecodeError):
-                if results:
-                    break
-                raise
-            groups = rows(page, town, street, day)
-            if groups:
-                m = re.search(r"Оновлено:\s*(\d\d[.-]\d\d[.-]\d{4} \d\d:\d\d)", page)
-                results.append((day, groups, m[1] if m else "не вказано"))
-    return results
