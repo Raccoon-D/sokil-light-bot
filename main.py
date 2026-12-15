@@ -122,12 +122,12 @@ def save_state(state):
 
 
 async def begin_check():
-    """All schedules share one rolling hour, including late and queued jobs."""
+    """All schedules share one rolling 15-minute interval, including late and queued jobs."""
     state = load_state()
     now = int(datetime.now(TZ).timestamp())
     remaining = seconds_until_check(state, now)
     if remaining > 0:
-        # Absorb small differences in runner startup without missing a whole hour.
+        # Absorb small differences in runner startup without missing a full interval.
         if remaining > PREPARE_AHEAD:
             logging.info("Повторну перевірку пропущено. До наступної ще %s с.", remaining)
             return False
@@ -313,6 +313,7 @@ def remove_subscriber(chat_id):
     data.setdefault("locations", {}).pop(str(chat_id), None)
     data.setdefault("setup", {}).pop(str(chat_id), None)
     data.setdefault("last_check", {}).pop(str(chat_id), None)
+    data.get("choice_versions", {}).pop(str(chat_id), None)
     data.setdefault("pending_choices", {}).pop(str(chat_id), None)
     save_subscriber_state(data)
     return True
@@ -336,6 +337,8 @@ def set_subscriber_location(chat_id, town, street, queue):
     changed = data["locations"].get(key) != target
     if changed:
         data["locations"][key] = target
+        # A new selection must not inherit an old receipt when returning to an address.
+        data.setdefault("choice_versions", {})[key] = os.urandom(16).hex()
         for field in ("deliveries", "reminders_sent", "last_check"):
             data[field].pop(key, None)
         data.setdefault("pending_choices", {})[key] = True
@@ -619,8 +622,10 @@ async def broadcast_to_subscribers(message, signature, photo_path=None, caption=
     logging.info("Перевіряю сповіщення для підписників: %s", len(subscribers))
     sent = skipped = failed = 0
     for chat_id in subscribers:
+        version = state.get("choice_versions", {}).get(str(chat_id))
+        kind = f"alert:{version}" if version else "alert"
         shared_key = (
-            shared_dedupe_key("alert", shared_location_key, chat_id, signature)
+            shared_dedupe_key(kind, shared_location_key, chat_id, signature)
             if shared_location_key else None
         )
         if shared_key and load_state().get("announced_deliveries", {}).get(shared_key) == signature:

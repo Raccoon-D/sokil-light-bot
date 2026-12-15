@@ -11,10 +11,10 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
 
 class ScheduleTests(unittest.TestCase):
-    def test_ten_hourly_slots_use_the_same_worker(self):
+    def test_twenty_hourly_slots_use_the_same_worker(self):
         minutes = []
         files = sorted(WORKFLOWS.glob("check_outages*.yml"))
-        self.assertEqual(len(files), 10)
+        self.assertEqual(len(files), 20)
         for path in files:
             workflow = path.read_text(encoding="utf-8")
             cron = re.findall(r'- cron: "(\d+) \* \* \* \*"', workflow)
@@ -27,19 +27,19 @@ class ScheduleTests(unittest.TestCase):
             else:
                 self.assertIn("uses: ./.github/workflows/check_outages.yml", workflow)
                 self.assertNotIn("runs-on:", workflow)
-        self.assertEqual(sorted(minutes), list(range(3, 60, 6)))
+        self.assertEqual(sorted(minutes), list(range(0, 60, 3)))
 
     @patch.dict(os.environ, FORCE_CHECK="0")
     def test_late_and_clustered_starts(self):
         state = {}
         self.assertEqual(plan_run(state, 10000), "full")
         state["last_check_started_at"] = 10000
-        for elapsed in (1, 180, 240, 360, 1800, 3239):
+        for elapsed in (1, 180, 240, 360, 600, 779):
             self.assertEqual(plan_run(state, 10000 + elapsed), "commands")
-        self.assertEqual(plan_run(state, 13240), "full")
-        self.assertEqual(seconds_until_check(state, 13240), 360)
-        self.assertEqual(seconds_until_check(state, 13599), 1)
-        self.assertEqual(seconds_until_check(state, 13600), 0)
+        self.assertEqual(plan_run(state, 10780), "full")
+        self.assertEqual(seconds_until_check(state, 10780), 120)
+        self.assertEqual(seconds_until_check(state, 10899), 1)
+        self.assertEqual(seconds_until_check(state, 10900), 0)
         self.assertEqual(plan_run(state, 18000), "full")
 
     @patch.dict(os.environ, FORCE_CHECK="1")

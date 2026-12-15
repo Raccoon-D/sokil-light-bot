@@ -8,9 +8,9 @@ import time
 
 
 STATE_PATHS = ("state.json", "subscribers.enc")
-CHECK_INTERVAL = 60 * 60
+CHECK_INTERVAL = 15 * 60
 # If the next slot is close, prepare the browser and wait out the remainder.
-PREPARE_AHEAD = 6 * 60
+PREPARE_AHEAD = 2 * 60
 
 
 def seconds_until_check(state, now):
