@@ -30,6 +30,102 @@ SPEC.loader.exec_module(BOT)
 
 
 class SubscriberTests(unittest.TestCase):
+    def test_full_day_at_0632_including_2400_in_legacy_and_selected(self):
+        day = date(2026, 12, 15)
+        text = ("ГПВ на 15.12.2026\nКовельський | Сокіл | Молодіжна | 8 | 4.1 | "
+                "2026-12-15 | 06:00-08:30 22:30-24:00")
+        now = datetime(2026, 12, 15, 6, 32, tzinfo=BOT.TZ)
+        for slots in (BOT.extract_events(text, day, "4.1"),
+                      BOT.selected_events(day, ["06:00-08:30 22:30-24:00"])):
+            upcoming = BOT.upcoming_events(slots, now)
+            self.assertEqual(len(upcoming), 2)
+            self.assertEqual(upcoming[-1][1].date(), day + timedelta(days=1))
+            msg = BOT.format_styled_message(day, upcoming, [], today=day)
+            self.assertIn("06:00–08:30", msg)
+            self.assertIn("22:30–24:00", msg)
+            later = now.replace(hour=20)
+            self.assertEqual(BOT.upcoming_events(slots, later), slots[-1:])
+            self.assertFalse(BOT.should_check_next_day(day, day, slots, later))
+            self.assertIsNone(BOT.find_removed_nearest_event("2026-12-15|4.1|22:30-24:00", slots, day, later))
+
+    def test_all_queues_and_encoded_start(self):
+        import base64
+        for queue in BOT.profiles.QUEUES:
+            text = queue + ",Луцьк,Лесі Українки"
+            code = base64.urlsafe_b64encode(text.encode("cp1251")).decode().rstrip("=")
+            choice = BOT.profiles.parse_choice({"text": "/start q_" + code})
+            self.assertEqual(choice, {"queue": queue, "town": "Луцьк", "street": "Лесі Українки"})
+            self.assertEqual(choice, BOT.profiles.parse_choice({"text": text}))
+        self.assertIsNone(BOT.profiles.parse_choice({"text": "7.2,Луцьк,Лесі Українки"}))
+
+    def test_private_form_and_no_fallback_for_unconfigured_private_chat(self):
+        import json
+        BOT.ensure_subscriber_state()
+        legacy = BOT.subscriber_location(111222333)
+        def update(uid, kind="private", **message):
+            asyncio.run(BOT.handle_telegram_update({"message": {"chat": {"type": kind, "id": uid}, **message}}))
+        selected = {"town":"Луцьк","street":"Лесі Українки","queue":"1.1"}
+        with patch.object(BOT, "telegram_send") as send:
+            update(42, text="/start")
+            self.assertIsNone(BOT.subscriber_location(42))
+            self.assertIn("web_app", send.call_args.args[2]["keyboard"][0][0])
+            update(42, web_app_data={"data":json.dumps({**selected, "chat_id": 555})})
+            self.assertIsNone(BOT.subscriber_location(42))
+            update(-111, "group", web_app_data={"data":json.dumps(selected)})
+            self.assertIsNone(BOT.subscriber_location(-111))
+            update(42, web_app_data={"data":json.dumps(selected)})
+            self.assertEqual(BOT.subscriber_location(42), selected)
+            update(42, text="2.2")
+            self.assertEqual(BOT.subscriber_location(42)["queue"], "2.2")
+            self.assertEqual(BOT.subscriber_location(111222333), legacy)
+            self.assertNotIn(555, BOT.load_subscriber_state()["subscribers"])
+
+    def test_same_street_separate_personal_deliveries_and_unchanged_legacy(self):
+        day = datetime.now(BOT.TZ).date() + timedelta(days=1)
+        def row(street, q, intervals):
+            return (f"<tr><td>Район</td><td>Луцьк</td><td>{street}</td><td>1</td>"
+                    f"<td>{q}</td><td>{day}</td><td>{intervals}</td></tr>")
+        html = (row("Лесі Українки","1.1","08:30-10:30<br>15:30-19:00") +
+                row("Лесі Українки","2.2","22:30-24:00") + row("Інша","1.1","01:00-02:00"))
+        groups = BOT.profiles.rows(html,"Луцьк","Лесі Українки",day)
+        BOT.ensure_subscriber_state()
+        for uid, queue in [(10,"1.1"),(20,"2.2")]:
+            BOT.set_subscriber_location(uid, "Луцьк", "Лесі Українки", queue)
+        self.assertFalse(BOT.set_subscriber_location(10, "Луцьк", "Лесі Українки", "1.1"))
+        with (
+            patch.object(BOT.profiles, "load_days", return_value=[(day,groups,"now")]) as fetch,
+            patch.object(BOT, "fetch_site_data", new_callable=AsyncMock) as old,
+            patch.object(BOT, "telegram_send") as send,
+        ):
+            asyncio.run(BOT.check_once(pending_only=True))
+            asyncio.run(BOT.check_once(pending_only=True))
+            fetch.assert_called_once()
+            old.assert_not_awaited()
+            messages = {call.args[0]:call.args[1] for call in send.call_args_list}
+            self.assertEqual(set(messages), {10,20})
+            self.assertIn("08:30–10:30", messages[10])
+            self.assertNotIn("22:30", messages[10])
+            self.assertNotIn("01:00", messages[10])
+            self.assertIn("22:30–24:00", messages[20])
+            self.assertNotIn("08:30", messages[20])
+            self.assertEqual(send.call_count, 2)
+            self.assertFalse(BOT.load_subscriber_state()["pending_choices"])
+            self.assertEqual(BOT.subscriber_location(111222333)["street"], "Молодіжна")
+
+    def test_last_telegram_choice_precedes_personal_lookup(self):
+        BOT.ensure_subscriber_state()
+        BOT.save_state({"last_check_started_at": 12345})
+        updates = [{"update_id":i, "message":{"chat":{"id":45,"type":"private"},
+                   "text":f"{q}, Луцьк, Лесі Українки"}} for i,q in enumerate(("1.1","2.2"),start=1)]
+        with (patch.object(BOT, "telegram_get_updates", return_value=updates),
+              patch.object(BOT, "RUN_ONCE", True), patch.object(BOT, "SYNC_STATE", True),
+              patch.object(BOT, "COMMANDS_ONLY", True), patch.object(BOT, "publish"),
+              patch.object(BOT, "telegram_send"), patch.object(BOT, "check_location", new=AsyncMock(return_value=None)) as check):
+            asyncio.run(BOT.main())
+            check.assert_awaited_once()
+            self.assertEqual(check.await_args.args[:4], ("Луцьк","Лесі Українки",[45],"2.2"))
+            self.assertEqual(BOT.load_subscriber_state()["last_update_id"], 2)
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         root = Path(self.temp_dir.name)

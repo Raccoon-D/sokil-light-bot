@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
+import profiles
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 
@@ -52,7 +53,7 @@ logging.basicConfig(
 )
 
 TIME_RE = re.compile(
-    r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)\s*[-–—]\s*([01]?\d|2[0-3]):([0-5]\d)(?!\d)"
+    r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)\s*[-–—]\s*([01]?\d|2[0-3]|24(?=:00)):([0-5]\d)(?!\d)"
 )
 DATE_DMY_RE = re.compile(r"(?<!\d)(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?!\d)")
 DATE_YMD_RE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
@@ -139,8 +140,10 @@ async def begin_check():
     return True
 
 
-def location_id(town, street):
+def location_id(town, street, queue=None):
     address = f"{town.strip().casefold()}|{street.strip().casefold()}"
+    if queue:
+        return hmac.new(BOT_TOKEN.encode(), f"{address}|{queue}".encode(), hashlib.sha256).hexdigest()[:20]
     return hashlib.sha256(address.encode("utf-8")).hexdigest()[:20]
 
 
@@ -251,10 +254,15 @@ def load_subscriber_state():
         for raw_id, location in data["locations"].items():
             if not isinstance(location, dict):
                 continue
+            if location.get("waiting") or ("queue" in location and location.get("queue") not in profiles.QUEUES):
+                clean_locations[str(raw_id)] = {"waiting": True}
+                continue
             town = str(location.get("town", "")).strip()[:80]
             street = str(location.get("street", "")).strip()[:100]
             if town and street:
                 clean_locations[str(raw_id)] = {"town": town, "street": street}
+                if "queue" in location:
+                    clean_locations[str(raw_id)]["queue"] = location["queue"]
         data["locations"] = clean_locations
         for chat_id in data["subscribers"]:
             data["locations"].setdefault(
@@ -280,14 +288,16 @@ def ensure_subscriber_state():
         save_subscriber_state(_new_subscriber_state())
 
 
-def add_subscriber(chat_id):
+def add_subscriber(chat_id, waiting=False):
     data = load_subscriber_state()
     chat_id = int(chat_id)
     if chat_id in data["subscribers"]:
         return False
     data["subscribers"].append(chat_id)
     data["subscribers"] = sorted(set(data["subscribers"]))
-    data.setdefault("locations", {}).setdefault(str(chat_id), {"town": TOWN_NAME, "street": STREET_NAME})
+    data["locations"][str(chat_id)] = (
+        {"waiting": True} if waiting else {"town": TOWN_NAME, "street": STREET_NAME}
+    )
     save_subscriber_state(data)
     return True
 
@@ -303,6 +313,7 @@ def remove_subscriber(chat_id):
     data.setdefault("locations", {}).pop(str(chat_id), None)
     data.setdefault("setup", {}).pop(str(chat_id), None)
     data.setdefault("last_check", {}).pop(str(chat_id), None)
+    data.setdefault("pending_choices", {}).pop(str(chat_id), None)
     save_subscriber_state(data)
     return True
 
@@ -313,23 +324,30 @@ def set_last_update_id(update_id):
     save_subscriber_state(data)
 
 
-def set_subscriber_location(chat_id, town, street):
+def set_subscriber_location(chat_id, town, street, queue):
+    if queue not in profiles.QUEUES or int(chat_id) <= 0:
+        raise ValueError("Invalid private choice")
     data = load_subscriber_state()
-    data.setdefault("locations", {})[str(int(chat_id))] = {
-        "town": town.strip()[:80],
-        "street": street.strip()[:100],
-    }
-    data.setdefault("setup", {}).pop(str(int(chat_id)), None)
-    data.setdefault("deliveries", {}).pop(str(int(chat_id)), None)
-    data.setdefault("reminders_sent", {}).pop(str(int(chat_id)), None)
+    key = str(chat_id)
+    target = {"town": town, "street": street, "queue": queue}
+    if chat_id not in data["subscribers"]:
+        data["subscribers"].append(chat_id)
+    data["setup"].pop(key, None)
+    changed = data["locations"].get(key) != target
+    if changed:
+        data["locations"][key] = target
+        for field in ("deliveries", "reminders_sent", "last_check"):
+            data[field].pop(key, None)
+        data.setdefault("pending_choices", {})[key] = True
     save_subscriber_state(data)
+    return changed
 
 
-def subscriber_location(chat_id):
-    data = load_subscriber_state()
-    return data.get("locations", {}).get(
-        str(int(chat_id)), {"town": TOWN_NAME, "street": STREET_NAME}
-    )
+def subscriber_location(chat_id, data=None):
+    if data is None:
+        data = load_subscriber_state()
+    loc = data["locations"].get(str(chat_id))
+    return loc if loc and not loc.get("waiting") else None
 
 
 def parse_date(text):
@@ -451,7 +469,7 @@ def extract_events(page_text, default_date, queue=None):
         for m in TIME_RE.finditer(line + " " + neighbor):
             sh, sm, eh, em = map(int, m.groups())
             start = datetime.combine(row_date, time(sh, sm), TZ)
-            end = datetime.combine(row_date, time(eh, em), TZ)
+            end = datetime.combine(row_date, time(eh % 24, em), TZ)
             if end <= start:
                 end += timedelta(days=1)
             events.append((start, end))
@@ -485,18 +503,8 @@ def telegram_send(chat_id, message, reply_markup=None):
 def telegram_send_menu(chat_id, message):
     state = load_subscriber_state()
     subscribed = int(chat_id) in state.get("subscribers", [])
-    if subscribed:
-        keyboard = [
-            [{"text": "📍 Змінити адресу", "callback_data": "settings"}],
-            [
-                {"text": "📊 Мій статус", "callback_data": "status"},
-                {"text": "🧪 Тест", "callback_data": "test"},
-            ],
-            [{"text": "🔕 Відписатися", "callback_data": "stop"}],
-        ]
-    else:
-        keyboard = [[{"text": "🔔 Підписатися", "callback_data": "start"}]]
-    telegram_send(chat_id, message, {"inline_keyboard": keyboard})
+    setup = state["setup"].get(str(chat_id), {})
+    telegram_send(chat_id, message, profiles.keyboard(subscribed, setup.get("step") == "queue"))
 
 
 def telegram_answer_callback(callback_id):
@@ -647,7 +655,8 @@ async def broadcast_to_subscribers(message, signature, photo_path=None, caption=
     return {"sent": sent, "skipped": skipped, "failed": failed}
 
 
-async def send_due_reminders(events, now=None, recipient_ids=None, shared_location_key=None):
+async def send_due_reminders(events, now=None, recipient_ids=None, shared_location_key=None, route=None):
+    town, street, queue = route or (TOWN_NAME, STREET_NAME, CURRENT_QUEUE)
     now = now or datetime.now(TZ)
     all_subscribers = load_subscriber_state()["subscribers"]
     subscribers = all_subscribers if recipient_ids is None else [cid for cid in recipient_ids if cid in all_subscribers]
@@ -662,7 +671,7 @@ async def send_due_reminders(events, now=None, recipient_ids=None, shared_locati
         message = (
             f"⏰ НАГАДУВАННЯ · {format_uk_date(start.date())}\n"
             f"За графіком відключення має початися о {start:%H:%M}.\n"
-            f"📍 {TOWN_NAME} · {STREET_NAME} · черга {CURRENT_QUEUE}\n"
+            f"📍 {town} · {street} · черга {queue}\n"
             f"Початок може зміститися; перевір актуальний графік."
         )
 
@@ -710,32 +719,76 @@ async def _reply_to_user(chat_id, message, with_menu=False):
         logging.warning("Не вдалося відповісти в Telegram (%s).", type(e).__name__)
 
 
-async def handle_menu_action(chat_id, action):
-    if action == "start":
-        added = add_subscriber(chat_id)
-        data = load_subscriber_state()
-        data.setdefault("setup", {})[str(chat_id)] = {"step": "town"}
-        save_subscriber_state(data)
-        message = "✅ Підписку увімкнено. Напиши місто або село, потім вулицю."
-        await _reply_to_user(chat_id, message, with_menu=True)
-    elif action == "settings":
-        data = load_subscriber_state()
-        data.setdefault("setup", {})[str(chat_id)] = {"step": "town"}
-        save_subscriber_state(data)
-        await _reply_to_user(chat_id, "Напиши назву міста або села. Потім попрошу вулицю.\n/cancel — скасувати.", with_menu=True)
-    elif action == "status":
-        data = load_subscriber_state()
-        location = data.get("locations", {}).get(str(chat_id), {"town": TOWN_NAME, "street": STREET_NAME})
-        checked = data.get("last_check", {}).get(str(chat_id), "ще не перевірявся")
-        await _reply_to_user(chat_id, f"📍 Адреса: {location.get('town')} · {location.get('street')}\n🕒 Остання перевірка: {checked}", with_menu=True)
-    elif action == "test":
-        await _reply_to_user(chat_id, "✅ Зв’язок працює: бот може надсилати вам повідомлення.", with_menu=True)
-    elif action == "stop":
-        removed = remove_subscriber(chat_id)
-        answer = "Підписку вимкнено." if removed else "Ви вже не підписані."
-        await _reply_to_user(chat_id, answer, with_menu=True)
-    elif action == "menu":
-        await _reply_to_user(chat_id, "Оберіть дію:", with_menu=True)
+async def handle_private(chat_id, message):
+    key = str(chat_id)
+    text = (message.get("text") or "").strip()
+    text = profiles.BUTTONS.get(text, text)
+    state = load_subscriber_state()
+    loc = subscriber_location(chat_id, state)
+    setup = state["setup"].get(key, {})
+    step = setup.get("step")
+    cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+
+    async def reply(body):
+        await _reply_to_user(chat_id, body, with_menu=True)
+
+    async def prompt(draft, body):
+        if chat_id not in state["subscribers"]:
+            state["subscribers"].append(chat_id)
+            state["locations"][key] = {"waiting": True}
+        state["setup"][key] = draft
+        save_subscriber_state(state)
+        await reply(body)
+
+    async def choose(target):
+        changed = set_subscriber_location(chat_id, **target)
+        title = "✅ Вибір збережено" if changed else "✅ Цей графік уже вибрано"
+        await reply(f"{title}\n{profiles.describe(target)}\nСповіщення приходитимуть у цей чат.")
+
+    target = profiles.parse_choice(message)
+    if target:
+        await choose(target)
+    elif "web_app_data" in message or text.startswith("/start q_"):
+        await reply("Не вдалося прочитати вибір. Відкрий «Налаштувати графік» ще раз.")
+    elif cmd in {"/stop", "/unsubscribe"}:
+        remove_subscriber(chat_id)
+        await reply("Сповіщення вимкнено.")
+    elif cmd == "/test":
+        await reply("✅ Тест успішний. Зв’язок працює.")
+    elif cmd in {"/start", "/subscribe"} and not loc:
+        await prompt({"step": "queue"}, "Ви підписалися на сповіщення ⚡\nВідкрий «Налаштувати графік» або надішли одним рядком\n4.2, Луцьк, Лесі Українки\n\nДо вибору адреси графіки не надходитимуть.")
+    elif cmd in {"/status", "/menu", "/start", "/subscribe", "/help"}:
+        stamp = state["last_check"].get(key)
+        details = profiles.describe(loc)
+        if loc and stamp:
+            details += f"\n🕒 {stamp}"
+        await reply(details + "\n\nНатисни «Налаштувати графік» або надішли чергу, місто й вулицю через кому.")
+    elif cmd == "/cancel":
+        state["setup"].pop(key, None)
+        save_subscriber_state(state)
+        await reply("Зміни скасовано.\n" + profiles.describe(loc))
+    elif cmd == "/settings":
+        await prompt({"step": "town"}, "Введи місто або село без скорочень.")
+    elif cmd == "/queue":
+        await prompt({"step": "queue"}, "Вибери чергу або напиши її номер.")
+    elif text.replace(",", ".") in profiles.QUEUES:
+        queue = text.replace(",", ".")
+        address = setup if step == "queue" and setup.get("street") else loc
+        if address:
+            await choose({"town": address["town"], "street": address["street"], "queue": queue})
+        else:
+            await prompt({"step": "town", "queue": queue}, "Введи місто або село.")
+    elif not cmd and step == "town" and profiles.address(text, True):
+        await prompt({"step": "street", "town": profiles.address(text, True), "queue": setup.get("queue")},
+                     "Введи вулицю без «вул.» і номера будинку.")
+    elif not cmd and step == "street" and profiles.address(text):
+        new = {"town": setup["town"], "street": profiles.address(text)}
+        if setup.get("queue") in profiles.QUEUES:
+            await choose(dict(new, queue=setup["queue"]))
+        else:
+            await prompt(dict(new, step="queue"), "Вибери чергу.")
+    elif text:
+        await reply("Відкрий форму або надішли дані в такому форматі\n4.2, Луцьк, Лесі Українки")
 
 
 async def handle_telegram_update(update):
@@ -746,9 +799,16 @@ async def handle_telegram_update(update):
         if chat.get("type") != "private" or not chat.get("id"):
             return
         callback_id = callback.get("id")
+        if (callback.get("from") or {}).get("id") != chat["id"]:
+            return
         if callback_id:
-            await asyncio.to_thread(telegram_answer_callback, callback_id)
-        await handle_menu_action(chat["id"], str(callback.get("data", "")))
+            try:
+                await asyncio.to_thread(telegram_answer_callback, callback_id)
+            except Exception:
+                logging.info("Обробляю стару кнопку без підтвердження натискання.")
+        action = callback.get("data")
+        if action in {"start", "settings", "menu", "test", "status", "stop"}:
+            await handle_private(chat["id"], {"text": "/" + action})
         return
 
     message = update.get("message") or {}
@@ -778,90 +838,11 @@ async def handle_telegram_update(update):
             await _reply_to_user(chat_id, answer)
         return
 
-    if chat.get("type") != "private":
+    if chat.get("type") != "private" or not isinstance(chat_id, int) or chat_id <= 0:
         return
-
-    state = load_subscriber_state()
-    setup = state.get("setup", {}).get(str(chat_id))
-    if setup and not text.startswith("/"):
-        if setup.get("step") == "town":
-            town = text.strip()
-            if not town or len(town) > 80:
-                await _reply_to_user(chat_id, "Надішли назву міста або села (до 80 символів).")
-                return
-            state["setup"][str(chat_id)] = {"step": "street", "town": town}
-            save_subscriber_state(state)
-            await _reply_to_user(chat_id, f"Місто: {town}. Тепер надішли назву вулиці.")
-        elif setup.get("step") == "street":
-            street = text.strip()
-            if not street or len(street) > 100:
-                await _reply_to_user(chat_id, "Надішли назву вулиці (до 100 символів).")
-                return
-            set_subscriber_location(chat_id, setup.get("town", TOWN_NAME), street)
-            await _reply_to_user(
-                chat_id,
-                f"✅ Адресу збережено: {setup.get('town')} · {street}.\n"
-                "Перевірю графік для цієї адреси під час наступного запуску.",
-                with_menu=True,
-            )
+    if (message.get("from") or {}).get("id", chat_id) != chat_id:
         return
-
-    if not text.startswith("/"):
-        return
-
-    command = text.split()[0].split("@")[0].lower()
-
-    logging.info("Отримано команду %s у приватному чаті.", command)
-
-    if command == "/test":
-        await _reply_to_user(
-            chat_id,
-            "✅ Тест успішний: бот може надсилати повідомлення в цей приватний чат.",
-            with_menu=True,
-        )
-    elif command == "/start":
-        added = add_subscriber(chat_id)
-        if added:
-            data = load_subscriber_state()
-            data.setdefault("setup", {})[str(chat_id)] = {"step": "town"}
-            save_subscriber_state(data)
-            answer = "✅ Ви підписалися. Надішліть назву міста або села, щоб налаштувати графік.\n/cancel — скасувати налаштування."
-        else:
-            location = subscriber_location(chat_id)
-            answer = (
-                f"Ви вже підписані на сповіщення для {location['town']} · {location['street']}.\n"
-                "/settings — змінити адресу\n/status — стан бота\n/stop — відписатися."
-            )
-        await _reply_to_user(chat_id, answer, with_menu=True)
-    elif command in {"/stop", "/unsubscribe"}:
-        removed = remove_subscriber(chat_id)
-        answer = "Підписку вимкнено." if removed else "Ви не були підписані. Надішліть /start, щоб підписатися."
-        await _reply_to_user(chat_id, answer, with_menu=True)
-    elif command == "/settings":
-        data = load_subscriber_state()
-        data.setdefault("setup", {})[str(chat_id)] = {"step": "town"}
-        save_subscriber_state(data)
-        await _reply_to_user(chat_id, "Надішли назву міста або села для графіка.\n/cancel — скасувати вибір.", with_menu=True)
-    elif command == "/cancel":
-        data = load_subscriber_state()
-        data.setdefault("setup", {}).pop(str(chat_id), None)
-        save_subscriber_state(data)
-        await _reply_to_user(chat_id, "Вибір адреси скасовано.", with_menu=True)
-    elif command == "/status":
-        data = load_subscriber_state()
-        location = data.get("locations", {}).get(str(chat_id), {"town": TOWN_NAME, "street": STREET_NAME})
-        checked = data.get("last_check", {}).get(str(chat_id), "ще не перевірявся")
-        await _reply_to_user(chat_id, f"📍 Адреса: {location.get('town')} · {location.get('street')}\n🕒 Остання перевірка: {checked}", with_menu=True)
-    elif command == "/menu":
-        await _reply_to_user(chat_id, "Оберіть дію:", with_menu=True)
-    elif command in {"/help", "/subscribe"}:
-        await _reply_to_user(
-            chat_id,
-            "Сповіщення надсилаються підписникам бота.\n"
-            "/start — підписатися\n/settings — вибрати адресу\n/status — стан і адреса\n"
-            "/stop — відписатися\n/test — перевірити зв’язок",
-            with_menu=True,
-        )
+    await handle_private(chat_id, message)
 
 
 async def process_telegram_updates_once(timeout=25):
@@ -877,6 +858,31 @@ async def process_telegram_updates_once(timeout=25):
         update_id = update.get("update_id")
         if update_id is not None:
             set_last_update_id(update_id)
+    return len(updates)
+
+
+async def poll_before_check():
+    timeout = 0
+    deadline = None
+    while True:
+        try:
+            count = await process_telegram_updates_once(timeout=timeout)
+        except Exception as exc:
+            logging.warning("Не вдалося прочитати команди (%s).", type(exc).__name__)
+            return
+        if SYNC_STATE:
+            publish()
+        if count == 100:
+            timeout = 0
+            continue
+        if deadline is None:
+            if not count or not load_subscriber_state()["setup"]:
+                return
+            deadline = asyncio.get_running_loop().time() + 120
+        remaining = int(deadline - asyncio.get_running_loop().time())
+        if remaining <= 0 or not load_subscriber_state()["setup"]:
+            return
+        timeout = min(remaining, 25)
 
 
 async def telegram_updates_loop():
@@ -1321,7 +1327,7 @@ async def fetch_site_data(town_name=None, street_name=None):
                 if next_text:
                     next_schedule_date = extract_schedule_date(next_text, tomorrow)
                     if (
-                        has_filtered_target_context(next_text)
+                        has_filtered_target_context(next_text, town_name, street_name)
                         and next_schedule_date == tomorrow
                     ):
                         full_text = next_text
@@ -1345,7 +1351,7 @@ async def fetch_site_data(town_name=None, street_name=None):
             grids_shot = await capture_first_screenshot(page)
         except Exception as e:
             logging.error("Не вдалося зробити 1-й скріншот (%s).", type(e).__name__)
-            grids_shot = SHOT_GRIDS_FILE
+            grids_shot = None
     finally:
         try:
             await browser.__aexit__(None, None, None)
@@ -1372,7 +1378,7 @@ def find_removed_nearest_event(previous_signature, current_events, schedule_date
     for match in TIME_RE.finditer(interval_text):
         sh, sm, eh, em = map(int, match.groups())
         start = datetime.combine(schedule_date, time(sh, sm), TZ)
-        end = datetime.combine(schedule_date, time(eh, em), TZ)
+        end = datetime.combine(schedule_date, time(eh % 24, em), TZ)
         if end <= start:
             end += timedelta(days=1)
         previous_events.append((start, end))
@@ -1386,7 +1392,12 @@ def find_removed_nearest_event(previous_signature, current_events, schedule_date
     return None if nearest_times in current_times else nearest
 
 
-def format_styled_message(schedule_date, events, houses, source_updated_at="не вказано", today=None, removed_event=None):
+def end_label(start, end):
+    return "24:00" if end.date() > start.date() and end.time() == time.min else end.strftime("%H:%M")
+
+
+def format_styled_message(schedule_date, events, houses, source_updated_at="не вказано", today=None, removed_event=None, route=None):
+    town, street, queue = route or (TOWN_NAME, STREET_NAME, CURRENT_QUEUE)
     today = today or datetime.now(TZ).date()
     if schedule_date == today + timedelta(days=1):
         headline = "📅 ГРАФІК НА ЗАВТРА ВЖЕ ОПУБЛІКОВАНО"
@@ -1395,34 +1406,35 @@ def format_styled_message(schedule_date, events, houses, source_updated_at="не
     else:
         headline = "⚡️ ВІДКЛЮЧЕННЯ СВІТЛА"
 
-    times_block = "\n".join(f"• {s:%H:%M}–{e:%H:%M}" for s, e in events)
+    times_block = "\n".join(f"• {s:%H:%M}–{end_label(s, e)}" for s, e in events)
     change_notice = ""
     if removed_event is not None:
         removed_start, removed_end = removed_event
         change_notice = (
             f"✅ НАЙБЛИЖЧЕ ВІДКЛЮЧЕННЯ СКАСОВАНО\n"
-            f"Було заплановано: {removed_start:%H:%M}–{removed_end:%H:%M}\n\n"
+            f"Було заплановано: {removed_start:%H:%M}–{end_label(removed_start, removed_end)}\n\n"
         )
 
     return (
         f"{change_notice}{headline}\n"
-        f"📍 {TOWN_NAME} · вул. {STREET_NAME}\n"
-        f"🔌 Черга {CURRENT_QUEUE} · {format_uk_date(schedule_date)}\n\n"
+        f"📍 {town} · вул. {street}\n"
+        f"🔌 Черга {queue} · {format_uk_date(schedule_date)}\n\n"
         f"🔴 Час відключень\n{times_block}\n\n"
         f"🕓 Джерело оновлено: {source_updated_at}\n"
         f"🔗 energy.volyn.ua"
     )
 
 
-def format_cancellation_message(schedule_date, source_updated_at="не вказано", removed_event=None):
+def format_cancellation_message(schedule_date, source_updated_at="не вказано", removed_event=None, route=None):
+    town, street, queue = route or (TOWN_NAME, STREET_NAME, CURRENT_QUEUE)
     removed_notice = ""
     if removed_event is not None:
         removed_start, removed_end = removed_event
-        removed_notice = f"Найближче відключення {removed_start:%H:%M}–{removed_end:%H:%M} скасовано.\n\n"
+        removed_notice = f"Найближче відключення {removed_start:%H:%M}–{end_label(removed_start, removed_end)} скасовано.\n\n"
     return (
         f"✅ ГРАФІК ЗМІНИВСЯ\n"
-        f"📍 {TOWN_NAME} · вул. {STREET_NAME}\n"
-        f"🔌 Черга {CURRENT_QUEUE} · {format_uk_date(schedule_date)}\n\n"
+        f"📍 {town} · вул. {street}\n"
+        f"🔌 Черга {queue} · {format_uk_date(schedule_date)}\n\n"
         f"{removed_notice}"
         f"У новому графіку заплановані відключення більше не зазначені.\n\n"
         f"🕓 Джерело оновлено: {source_updated_at}\n"
@@ -1430,52 +1442,118 @@ def format_cancellation_message(schedule_date, source_updated_at="не вказ�
     )
 
 
-def has_filtered_target_context(page_text):
+def has_filtered_target_context(page_text, town=None, street=None):
     low = page_text.lower()
     return (
         "фільтр:" in low
-        and TOWN_NAME.lower() in low
-        and STREET_NAME.lower() in low
+        and (town or TOWN_NAME).lower() in low
+        and (street or STREET_NAME).lower() in low
         and bool(QUEUE_RE.search(page_text))
     )
 
 
-async def check_location(town_name, street_name, recipient_ids):
-    global TOWN_NAME, STREET_NAME, CURRENT_QUEUE
-    TOWN_NAME, STREET_NAME = town_name, street_name
-    logging.info("Перевіряю графік для %s, %s", TOWN_NAME, STREET_NAME)
-    text, grids_shot, schedule_date = await fetch_site_data(town_name, street_name)
+def selected_events(day, lines):
+    events = set()
+    for line in lines:
+        if line.strip() in {"", "-", "—"} or "відсутні" in line.casefold():
+            continue
+        matches = list(TIME_RE.finditer(line))
+        if not matches:
+            raise ValueError("Unrecognized schedule interval")
+        for match in matches:
+            sh, sm, eh, em = map(int, match.groups())
+            start = datetime.combine(day, time(sh, sm), TZ)
+            end = datetime.combine(day, time(eh % 24, em), TZ)
+            if end <= start:
+                end += timedelta(days=1)
+            events.add((start, end))
+    return sorted(events)
 
-    if not text.strip() or any(
-        k in text for k in ["Триває перевірка безпеки", "Трохи зачекайте", "Cloudflare", "Ray ID:", "Verify you are human"]
-    ):
-        logging.warning("Cloudflare Challenge — пропускаю без відправки в Telegram.")
-        return
 
-    now = datetime.now(TZ)
-    CURRENT_QUEUE = extract_queue_for_address(text, town_name, street_name)
-    if CURRENT_QUEUE is None:
-        logging.warning("Не вдалося надійно визначити чергу для вибраної адреси; повідомлення не надсилаю.")
-        return
-    events = extract_events(text, schedule_date, CURRENT_QUEUE)
+def pick_schedule(days, queue, previous_signature, now):
+    result = None
+    for day, groups, updated in days:
+        if queue not in groups:
+            continue
+        events = selected_events(day, groups[queue])
+        result = day, events, updated
+        if (day != now.date() or upcoming_events(events, now)
+                or find_removed_nearest_event(previous_signature, events, day, now)):
+            break
+    return result
+
+
+def subscriber_route(chat_id, data):
+    loc = subscriber_location(chat_id, data)
+    return (loc["town"], loc["street"], loc.get("queue")) if loc else None
+
+
+async def choice_notice(recipients, message):
+    data = load_subscriber_state()
+    for chat_id in recipients:
+        if str(chat_id) in data.get("pending_choices", {}):
+            await _reply_to_user(chat_id, message, with_menu=True)
+
+
+async def check_location(town_name, street_name, recipient_ids, selected_queue=None, cache=None):
+    location_key = location_id(town_name, street_name, selected_queue)
+    previous_signature = previous_schedule(load_state(), location_key)
+    logging.info("Перевіряю графік для групи підписників.")
+    if selected_queue:
+        key = (town_name, street_name)
+        if cache is None:
+            cache = {}
+        if key not in cache:
+            cache[key] = await asyncio.to_thread(
+                profiles.load_days, SOURCE_URL, town_name, street_name, datetime.now(TZ).date()
+            )
+        now = datetime.now(TZ)
+        days = cache[key]
+        chosen = pick_schedule(days, selected_queue, previous_signature, now)
+        if not chosen:
+            options = sorted({q for _, groups, _ in days for q in groups})
+            if options:
+                await choice_notice(recipient_ids, f"Для цієї адреси знайдено інші черги — {', '.join(options)}. "
+                                    "Перевір вибір через «Налаштувати графік».")
+                return "чергу не підтверджено"
+            await choice_notice(recipient_ids, "Поки що немає підтвердженого графіка для цієї адреси. "
+                                "Перевір назви міста та вулиці. Спробую ще раз під час наступної перевірки.")
+            return "немає даних"
+        schedule_date, events, source_updated_at = chosen
+        current_queue = selected_queue
+        grids_shot = None
+    else:
+        text, grids_shot, schedule_date = await fetch_site_data(town_name, street_name)
+        if not text.strip() or any(k in text for k in ("Триває перевірка безпеки", "Трохи зачекайте",
+                                                       "Cloudflare", "Ray ID:", "Verify you are human")):
+            return "джерело недоступне"
+        now = datetime.now(TZ)
+        current_queue = extract_queue_for_address(text, town_name, street_name)
+        if current_queue is None:
+            return "чергу не підтверджено"
+        events = extract_events(text, schedule_date, current_queue)
+        source_updated_at = extract_update_stamp(text)
+        if not events and not has_filtered_target_context(text, town_name, street_name):
+            return "немає даних"
+
+    route = (town_name, street_name, current_queue)
     upcoming = upcoming_events(events, now)
-    source_updated_at = extract_update_stamp(text)
     logging.info("events_count=%s | future_events_count=%s", len(events), len(upcoming))
-
-    state = load_state()
-    location_key = location_id(town_name, street_name)
-    previous_signature = previous_schedule(state, location_key)
+    current = load_subscriber_state()
+    recipient_ids = [cid for cid in recipient_ids if cid in current["subscribers"]
+                     and subscriber_route(cid, current) == (town_name, street_name, selected_queue)]
+    if not recipient_ids:
+        return "немає одержувачів"
+    if not upcoming and not find_removed_nearest_event(previous_signature, events, schedule_date, now):
+        await choice_notice(recipient_ids, f"Для черги {current_queue} на {format_uk_date(schedule_date)} "
+                            "у графіку немає майбутніх відключень.")
 
     if not events:
-        if not has_filtered_target_context(text):
-            logging.warning("Не знайдено підтвердження фільтра адреси; повідомлення про скасування пропускаю.")
-            return
-
         removed_event = find_removed_nearest_event(
             previous_signature, [], schedule_date, now
         )
-        empty_signature = f"{schedule_date.isoformat()}|{CURRENT_QUEUE}|none"
-        active_prefix = f"{schedule_date.isoformat()}|{CURRENT_QUEUE}|"
+        empty_signature = f"{schedule_date.isoformat()}|{current_queue}|none"
+        active_prefix = f"{schedule_date.isoformat()}|{current_queue}|"
         had_active_schedule = (
             previous_signature.startswith(active_prefix)
             and previous_signature != empty_signature
@@ -1485,7 +1563,7 @@ async def check_location(town_name, street_name, recipient_ids):
             await broadcast_to_subscribers("", previous_signature, only_pending=True, recipient_ids=recipient_ids, shared_location_key=location_key)
         elif had_active_schedule:
             await broadcast_to_subscribers(
-                format_cancellation_message(schedule_date, source_updated_at, removed_event),
+                format_cancellation_message(schedule_date, source_updated_at, removed_event, route=route),
                 f"{empty_signature}|cancelled",
                 recipient_ids=recipient_ids,
                 shared_location_key=location_key,
@@ -1496,8 +1574,8 @@ async def check_location(town_name, street_name, recipient_ids):
         save_location_signature(location_key, empty_signature)
         return
 
-    intervals_sig = ",".join(f"{s:%H:%M}-{e:%H:%M}" for s, e in events)
-    signature = f"{schedule_date.isoformat()}|{CURRENT_QUEUE}|{intervals_sig}"
+    intervals_sig = ",".join(f"{s:%H:%M}-{end_label(s, e)}" for s, e in events)
+    signature = f"{schedule_date.isoformat()}|{current_queue}|{intervals_sig}"
 
     removed_event = find_removed_nearest_event(
         previous_signature, events, schedule_date, now
@@ -1512,7 +1590,7 @@ async def check_location(town_name, street_name, recipient_ids):
     if schedule_date == now.date() and not upcoming:
         if removed_event is not None:
             message = format_cancellation_message(
-                schedule_date, source_updated_at, removed_event
+                schedule_date, source_updated_at, removed_event, route=route
             )
             await broadcast_to_subscribers(message, signature, recipient_ids=recipient_ids, shared_location_key=location_key)
         else:
@@ -1522,7 +1600,7 @@ async def check_location(town_name, street_name, recipient_ids):
         return
 
     msg = format_styled_message(
-        schedule_date, upcoming, [], source_updated_at, removed_event=removed_event
+        schedule_date, upcoming, [], source_updated_at, removed_event=removed_event, route=route
     )
     if previous_signature == signature:
         logging.info("Розклад той самий; перевіряю лише невдалі надсилання.")
@@ -1537,32 +1615,34 @@ async def check_location(town_name, street_name, recipient_ids):
     )
 
     save_location_signature(location_key, signature)
-    await send_due_reminders(upcoming, now=now, recipient_ids=recipient_ids, shared_location_key=location_key)
+    await send_due_reminders(upcoming, now=now, recipient_ids=recipient_ids, shared_location_key=location_key, route=route)
 
 
-async def check_once():
+async def check_once(pending_only=False):
     state = load_subscriber_state()
-    groups = {}
+    groups, cache = {}, {}
     for chat_id in state["subscribers"]:
-        location = state.get("locations", {}).get(str(chat_id), {"town": TOWN_NAME, "street": STREET_NAME})
-        key = (location.get("town", TOWN_NAME).strip(), location.get("street", STREET_NAME).strip())
-        groups.setdefault(key, []).append(chat_id)
-    if not groups:
-        groups[(TOWN_NAME, STREET_NAME)] = []
-    for (town, street), recipients in groups.items():
+        route = subscriber_route(chat_id, state)
+        if not route:
+            continue
+        if pending_only and (not route[2] or str(chat_id) not in state.get("pending_choices", {})):
+            continue
+        groups.setdefault(route, []).append(chat_id)
+    for route, recipients in groups.items():
+        town, street, queue = route
         try:
-            await check_location(town, street, recipients)
-            result = "перевірка виконана"
+            result = await check_location(town, street, recipients, queue, cache) or "перевірка виконана"
         except Exception as e:
-            logging.error("Перевірка адреси %s, %s завершилася помилкою (%s).", town, street, type(e).__name__)
+            logging.error("Не вдалося перевірити графік (%s).", type(e).__name__)
             result = "помилка перевірки"
+            await choice_notice(recipients, "Не вдалося отримати графік. Вибір збережено, повторю під час наступної перевірки.")
         data = load_subscriber_state()
         stamp = datetime.now(TZ).strftime("%d.%m.%Y %H:%M") + " · " + result
         for chat_id in recipients:
-            if chat_id in data["subscribers"]:
-                data.setdefault("last_check", {})[str(chat_id)] = stamp
+            if chat_id in data["subscribers"] and subscriber_route(chat_id, data) == route:
+                data["last_check"][str(chat_id)] = stamp
+                data.setdefault("pending_choices", {}).pop(str(chat_id), None)
         save_subscriber_state(data)
-        # Don't risk losing delivery receipts while waiting for another address.
         if SYNC_STATE:
             publish()
 
@@ -1591,14 +1671,11 @@ async def main():
         if SYNC_STATE:
             load_state()
             load_subscriber_state()
-        try:
-            await process_telegram_updates_once(timeout=0)
-        except Exception as e:
-            logging.warning("Не вдалося прочитати підписки (%s).", type(e).__name__)
+        await poll_before_check()
         if SYNC_STATE:
-            # Persist command offsets even if a schedule check isn't due yet.
-            publish()
             if COMMANDS_ONLY:
+                if load_subscriber_state().get("pending_choices"):
+                    await check_once(pending_only=True)
                 logging.info("Команди Telegram оброблено. Час перевірки графіка ще не настав.")
                 return
             if not await begin_check():
