@@ -575,6 +575,22 @@ def _is_unreachable_chat_error(error):
     )
 
 
+def delivery_pending(state, chat_id):
+    """Recover unconfirmed sends, including receipts saved before retries were added."""
+    receipt = state["deliveries"].get(str(chat_id), {})
+    return receipt.get("text_sent") is False and not receipt.get("superseded")
+
+
+def needs_check(state, chat_id):
+    return str(chat_id) in state.get("pending_choices", {}) or delivery_pending(state, chat_id)
+
+
+def has_pending_checks():
+    state = load_subscriber_state()
+    return any(needs_check(state, cid) and subscriber_location(cid, state)
+               for cid in state["subscribers"])
+
+
 async def _send_to_subscriber(chat_id, message, signature, photo_path=None, caption=""):
     has_photo = (bool(photo_path) if isinstance(photo_path, bytes) else
                  photo_path is not None and photo_path.exists()) and len(message) <= 950
@@ -592,9 +608,12 @@ async def _send_to_subscriber(chat_id, message, signature, photo_path=None, capt
         state["deliveries"][delivery_key] = delivery
         save_subscriber_state(state)
     else:
-        # Retry the exact same text after a temporary Telegram/network failure.
-        message = delivery.get("message") or message
-        delivery.setdefault("message", message)
+        # Prefer the latest filtered hours when a retry crosses an outage boundary.
+        message = message or delivery.get("message")
+        if not message:
+            return "failed"
+        delivery["message"] = message
+        delivery.pop("superseded", None)
 
     if delivery.get("text_sent"):
         return "already_sent"
@@ -618,6 +637,8 @@ async def _send_to_subscriber(chat_id, message, signature, photo_path=None, capt
         if _is_unreachable_chat_error(e):
             remove_subscriber(chat_id)
             logging.info("Видалив недоступний чат зі списку підписників.")
+        elif isinstance(e, (ConnectionError, getattr(requests, "ConnectionError", ConnectionError))):
+            return "connection_failed"
         return "failed"
 
     delivery["text_sent"] = True
@@ -627,7 +648,7 @@ async def _send_to_subscriber(chat_id, message, signature, photo_path=None, capt
     return "sent"
 
 
-async def broadcast_to_subscribers(message, signature, photo_path=None, caption="", only_pending=False, recipient_ids=None, shared_location_key=None):
+async def broadcast_to_subscribers(message, signature, photo_path=None, caption="", recipient_ids=None, shared_location_key=None):
     state = load_subscriber_state()
     subscribers = state["subscribers"] if recipient_ids is None else [cid for cid in recipient_ids if cid in state["subscribers"]]
     if not subscribers:
@@ -647,13 +668,13 @@ async def broadcast_to_subscribers(message, signature, photo_path=None, caption=
             skipped += 1
             logging.info("Дублікат сповіщення пропущено для підписника.")
             continue
-        if only_pending:
-            delivery = state.get("deliveries", {}).get(str(chat_id), {})
-            if delivery.get("signature") != signature or delivery.get("text_sent"):
-                skipped += 1
-                continue
 
         result = await _send_to_subscriber(chat_id, message, signature, photo_path, caption)
+        if result == "connection_failed":
+            # One bounded retry. If the upload failed, fall back to a smaller text request.
+            logging.warning("Збій з’єднання з Telegram. Повторюю доставку текстом через 3 с.")
+            await asyncio.sleep(3)
+            result = await _send_to_subscriber(chat_id, message, signature)
         if result == "sent":
             sent += 1
         elif result == "already_sent":
@@ -763,6 +784,8 @@ async def handle_private(chat_id, message):
     async def choose(target):
         changed = set_subscriber_location(chat_id, **target)
         title = "✅ Вибір збережено" if changed else "✅ Цей графік уже вибрано"
+        if not changed and delivery_pending(state, chat_id):
+            title = "⏳ Доставку не підтверджено. Перевірю графік повторно."
         await reply(f"{title}\n{profiles.describe(target)}\nСповіщення приходитимуть у цей чат.")
 
     target = profiles.parse_choice(message)
@@ -780,7 +803,9 @@ async def handle_private(chat_id, message):
     elif cmd in {"/status", "/menu", "/start", "/subscribe", "/help"}:
         stamp = state["last_check"].get(key)
         details = profiles.describe(loc)
-        if loc and stamp:
+        if loc and delivery_pending(state, chat_id):
+            details += "\n⏳ Доставку не підтверджено. Повторю під час наступної перевірки."
+        elif loc and stamp:
             details += f"\n🕒 {stamp}"
         await reply(details + "\n\nНатисни «Налаштувати графік» або напиши лише номер черги, наприклад 4.2.")
     elif cmd == "/cancel":
@@ -1619,10 +1644,8 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
             previous_signature.startswith(active_prefix)
             and previous_signature != empty_signature
         )
-        if schedule_date == now.date() and removed_event is None:
-            logging.info("На сьогодні більше немає актуальних відключень; застаріле повідомлення не надсилаю.")
-            await broadcast_to_subscribers("", previous_signature, only_pending=True, recipient_ids=recipient_ids, shared_location_key=location_key)
-        elif had_active_schedule:
+        cancelled = had_active_schedule and (schedule_date != now.date() or removed_event is not None)
+        if cancelled:
             await broadcast_to_subscribers(
                 format_cancellation_message(schedule_date, source_updated_at, removed_event, route=route),
                 f"{empty_signature}|cancelled",
@@ -1633,7 +1656,7 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
         else:
             logging.info("Відключень у підтвердженому графіку немає.")
         save_location_signature(location_key, empty_signature)
-        return
+        return None if cancelled else "немає майбутніх відключень"
 
     intervals_sig = ",".join(f"{s:%H:%M}-{end_label(s, e)}" for s, e in events)
     signature = f"{schedule_date.isoformat()}|{current_queue}|{intervals_sig}"
@@ -1656,7 +1679,8 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
             await broadcast_to_subscribers(message, signature, recipient_ids=recipient_ids, shared_location_key=location_key)
         else:
             logging.info("На сьогодні залишилися лише минулі інтервали; повторне застаріле сповіщення пропускаю.")
-            await broadcast_to_subscribers("", signature, only_pending=True, recipient_ids=recipient_ids, shared_location_key=location_key)
+            save_location_signature(location_key, signature)
+            return "немає майбутніх відключень"
         save_location_signature(location_key, signature)
         return
 
@@ -1686,7 +1710,7 @@ async def check_once(pending_only=False):
         route = subscriber_route(chat_id, state)
         if not route:
             continue
-        if pending_only and (not route[2] or str(chat_id) not in state.get("pending_choices", {})):
+        if pending_only and not needs_check(state, chat_id):
             continue
         groups.setdefault(route, []).append(chat_id)
     image_plan = {}
@@ -1702,11 +1726,18 @@ async def check_once(pending_only=False):
             result = "помилка перевірки"
             await choice_notice(recipients, "Не вдалося отримати графік. Вибір збережено, повторю під час наступної перевірки.")
         data = load_subscriber_state()
-        stamp = datetime.now(TZ).strftime("%d.%m.%Y %H:%M") + " · " + result
+        stamp = datetime.now(TZ).strftime("%d.%m.%Y %H:%M") + " · "
         for chat_id in recipients:
             if chat_id in data["subscribers"] and subscriber_route(chat_id, data) == route:
-                data["last_check"][str(chat_id)] = stamp
-                data.setdefault("pending_choices", {}).pop(str(chat_id), None)
+                key = str(chat_id)
+                if result == "немає майбутніх відключень" and delivery_pending(data, chat_id):
+                    data["deliveries"][key]["superseded"] = True
+                if delivery_pending(data, chat_id):
+                    data["last_check"][key] = stamp + "доставку не підтверджено"
+                    logging.warning("Графік залишився в черзі повторної доставки.")
+                else:
+                    data["last_check"][key] = stamp + result
+                data.setdefault("pending_choices", {}).pop(key, None)
         save_subscriber_state(data)
         if SYNC_STATE:
             publish()
@@ -1741,7 +1772,7 @@ async def main():
             await poll_before_check()
         if SYNC_STATE:
             if COMMANDS_ONLY:
-                pending = bool(load_subscriber_state().get("pending_choices"))
+                pending = has_pending_checks()
                 if stage == "inbox":
                     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                         print(f"pending={int(pending)}", file=output)
@@ -1750,7 +1781,7 @@ async def main():
                 await check_once(pending_only=True)
                 return
             if not await begin_check():
-                if load_subscriber_state().get("pending_choices"):
+                if has_pending_checks():
                     await check_once(pending_only=True)
                 return
         try:
