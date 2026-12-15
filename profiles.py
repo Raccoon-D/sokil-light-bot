@@ -11,6 +11,19 @@ BUTTONS = {"🔌 Черга": "/queue", "📍 Адреса": "/settings", "📋 
            "🔕 Відписатися": "/stop", "🔔 Підписатися": "/start", "Скасувати": "/cancel"}
 
 
+# Public search rows from the Volyn directory. Never displayed as user addresses.
+# Each result must also match the requested queue and date in the live table.
+QUEUE_STREETS = {
+    **dict.fromkeys(("2.2", "3.1", "3.2", "4.1", "4.2", "5.2", "6.1", "6.2"), "Рівненська"),
+    **dict.fromkeys(("1.1", "2.1", "5.1"), "Захисників України"),
+    "1.2": "Бічна",
+}
+
+
+def queue_only(queue):
+    return {"town": "", "street": "", "queue": queue}
+
+
 def keyboard(active, picking=False):
     rows = [[{"text": "⚡ Налаштувати графік", "web_app": {"url": APP}}]]
     if picking:
@@ -41,6 +54,8 @@ def parse_choice(message):
             if not isinstance(raw, str) or len(raw) > 1024:
                 return None
             item = json.loads(raw)
+            if isinstance(item, dict) and set(item) == {"queue"} and item["queue"] in QUEUES:
+                return queue_only(item["queue"])
             if not isinstance(item, dict) or set(item) != {"town", "street", "queue"}:
                 return None
             town, street, queue = item["town"], item["street"], item["queue"]
@@ -51,6 +66,8 @@ def parse_choice(message):
                     return None
                 code = text.split("q_", 1)[1]
                 text = base64.b64decode(code + "=" * (-len(code) % 4), altchars=b"-_", validate=True).decode("cp1251")
+                if text in QUEUES:
+                    return queue_only(text)
             queue, town, street = (part.strip() for part in text.split(","))
         town, street = address(town, True), address(street)
         if town and street and queue in QUEUES:
@@ -63,6 +80,8 @@ def parse_choice(message):
 def describe(loc):
     if not loc or loc.get("waiting"):
         return "Графік ще не вибрано."
+    if not loc.get("town") and loc.get("queue") in QUEUES:
+        return f"🔌 Черга {loc['queue']} · Волинська область"
     return f"📍 {loc['town']} · {loc['street']}\n🔌 Черга {loc.get('queue') or 'за адресою'}"
 
 
