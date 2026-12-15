@@ -505,18 +505,55 @@ class SubscriberTests(unittest.TestCase):
         self.assertTrue(BOT.should_check_next_day(date(2026, 12, 3), date(2026, 12, 3), [finished], now))
         self.assertEqual(BOT.upcoming_events([finished, future], now), [future])
 
-    def test_failed_delivery_retries_the_same_message(self):
+    def test_recover_failed_personal_send_even_after_old_worker_cleared_choice(self):
+        BOT.ensure_subscriber_state()
+        day = datetime.now(BOT.TZ).date() + timedelta(days=1)
+        for cid in (10, 20):
+            BOT.set_subscriber_location(cid, "Місто", "Вулиця", "1.2")
+        days = [(day, {"1.2":["22:30-24:00"]}, "now")]
+        with (patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=days)),
+              patch.object(BOT, "SHARED_DEDUPE_KEY", "k"*32),
+              patch.object(BOT.asyncio, "sleep", new=AsyncMock()),
+              patch.object(BOT, "telegram_send", side_effect=[ConnectionError(), ConnectionError(), None]) as send):
+            asyncio.run(BOT.check_once(pending_only=True))
+            self.assertEqual([c.args[0] for c in send.call_args_list], [10,10,20])
+            state = BOT.load_subscriber_state()
+            state["pending_choices"] = {}
+            BOT.save_subscriber_state(state)
+            self.assertIn("доставку не підтверджено", state["last_check"]["10"])
+            self.assertTrue(BOT.has_pending_checks())
+            self.assertFalse(BOT.set_subscriber_location(10, "Місто", "Вулиця", "1.2"))
+            send.reset_mock(side_effect=True)
+            asyncio.run(BOT.check_once(pending_only=True))
+            asyncio.run(BOT.check_once(pending_only=True))
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0], 10)
+            self.assertIn("22:30–24:00", send.call_args.args[1])
+            self.assertFalse(BOT.has_pending_checks())
+
+    def test_connection_error_upload_retries_text_once(self):
+        BOT.ensure_subscriber_state()
+        with (patch.object(BOT.asyncio, "sleep", new=AsyncMock()),
+              patch.object(BOT, "telegram_send_photo", side_effect=ConnectionError()) as photo,
+              patch.object(BOT, "telegram_send") as send):
+            for _ in range(2):
+                asyncio.run(BOT.broadcast_to_subscribers("hours", "signature", b"image"))
+            photo.assert_called_once()
+            send.assert_called_once_with(111222333, "hours")
+            self.assertFalse(BOT.has_pending_checks())
+
+    def test_failed_delivery_refreshes_stale_hours(self):
         BOT.ensure_subscriber_state()
         signature = "2026-12-04|4.1|08:00-09:00"
         first_message = "Оновлення графіка"
         with patch.object(BOT, "telegram_send", side_effect=[ConnectionError(), None]) as send:
             first = asyncio.run(BOT._send_to_subscriber(111222333, first_message, signature))
             second = asyncio.run(BOT._send_to_subscriber(111222333, "Інший текст", signature))
-        self.assertEqual(first, "failed")
+        self.assertEqual(first, "connection_failed")
         self.assertEqual(second, "sent")
         self.assertEqual(send.call_count, 2)
         self.assertEqual(send.call_args_list[0].args[1], first_message)
-        self.assertEqual(send.call_args_list[1].args[1], first_message)
+        self.assertEqual(send.call_args_list[1].args[1], "Інший текст")
 
 
     def test_today_is_kept_when_it_has_a_future_outage(self):
