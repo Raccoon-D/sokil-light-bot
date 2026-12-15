@@ -48,35 +48,41 @@ jobs:
         id: plan
         run: python action_state.py
 
+      - name: Install Telegram dependencies
+        run: python -m pip install -r requirements-telegram.txt
+
+      - name: Read Telegram choices first
+        id: telegram
+        run: BOT_COMMANDS_ONLY=1 python main.py
+        env:
+          BOT_STAGE: inbox
+          BOT_SYNC_STATE: "1"
+          RUN_ONCE: "1"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
       - name: Install system dependencies
-        if: steps.plan.outputs.mode == 'full'
+        if: steps.plan.outputs.mode == 'full' || steps.telegram.outputs.pending == '1'
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb libgtk-3-0 libdbus-glib-1-2 libnss3 \
             libasound2t64 libatk-bridge2.0-0 libcups2 fonts-liberation
 
-      - name: Install Python dependencies
-        run: |
-          if [ "${{ steps.plan.outputs.mode }}" = full ]; then
-            python -m pip install -r requirements.txt
-          else
-            python -m pip install -r requirements-telegram.txt
-          fi
+      - name: Install browser dependencies
+        if: steps.plan.outputs.mode == 'full' || steps.telegram.outputs.pending == '1'
+        run: python -m pip install -r requirements.txt
 
       - name: Fetch Camoufox browser
-        if: steps.plan.outputs.mode == 'full'
+        if: steps.plan.outputs.mode == 'full' || steps.telegram.outputs.pending == '1'
         run: camoufox fetch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run bot
-        run: |
-          case "${{ steps.plan.outputs.mode }}" in
-            full) xvfb-run -a python main.py ;;
-            commands) BOT_COMMANDS_ONLY=1 python main.py ;;
-            *) echo "Unexpected check mode" >&2; exit 1 ;;
-          esac
+        if: steps.plan.outputs.mode == 'full' || steps.telegram.outputs.pending == '1'
+        run: xvfb-run -a python main.py
         env:
+          BOT_STAGE: ${{ steps.plan.outputs.mode == 'full' && 'full' || 'pending' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SHARED_DEDUPE_KEY: ${{ secrets.SHARED_DEDUPE_KEY }}

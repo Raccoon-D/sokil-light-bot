@@ -83,9 +83,8 @@ class SubscriberTests(unittest.TestCase):
     def test_same_street_separate_personal_deliveries_and_unchanged_legacy(self):
         day = datetime.now(BOT.TZ).date() + timedelta(days=1)
         def row(street, q, intervals):
-            return (f"<tr><td>Район</td><td>Луцьк</td><td>{street}</td><td>1</td>"
-                    f"<td>{q}</td><td>{day}</td><td>{intervals}</td></tr>")
-        html = (row("Лесі Українки","1.1","08:30-10:30<br>15:30-19:00") +
+            return f"Район | Луцьк | {street} | 1 | {q} | {day} | {intervals}\n"
+        html = (row("Лесі Українки","1.1","08:30-10:30 15:30-19:00") +
                 row("Лесі Українки","2.2","22:30-24:00") + row("Інша","1.1","01:00-02:00"))
         groups = BOT.profiles.rows(html,"Луцьк","Лесі Українки",day)
         BOT.ensure_subscriber_state()
@@ -93,14 +92,12 @@ class SubscriberTests(unittest.TestCase):
             BOT.set_subscriber_location(uid, "Луцьк", "Лесі Українки", queue)
         self.assertFalse(BOT.set_subscriber_location(10, "Луцьк", "Лесі Українки", "1.1"))
         with (
-            patch.object(BOT.profiles, "load_days", return_value=[(day,groups,"now")]) as fetch,
-            patch.object(BOT, "fetch_site_data", new_callable=AsyncMock) as old,
+            patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=[(day, groups, "now")])) as fetch,
             patch.object(BOT, "telegram_send") as send,
         ):
             asyncio.run(BOT.check_once(pending_only=True))
             asyncio.run(BOT.check_once(pending_only=True))
-            fetch.assert_called_once()
-            old.assert_not_awaited()
+            fetch.assert_awaited_once_with("Луцьк", "Лесі Українки", personal=True)
             messages = {call.args[0]:call.args[1] for call in send.call_args_list}
             self.assertEqual(set(messages), {10,20})
             self.assertIn("08:30–10:30", messages[10])
@@ -121,7 +118,14 @@ class SubscriberTests(unittest.TestCase):
               patch.object(BOT, "RUN_ONCE", True), patch.object(BOT, "SYNC_STATE", True),
               patch.object(BOT, "COMMANDS_ONLY", True), patch.object(BOT, "publish"),
               patch.object(BOT, "telegram_send"), patch.object(BOT, "check_location", new=AsyncMock(return_value=None)) as check):
-            asyncio.run(BOT.main())
+            import os
+            output = BOT.STATE_FILE.with_suffix(".outputs")
+            with patch.dict(os.environ, BOT_STAGE="inbox", GITHUB_OUTPUT=str(output)):
+                asyncio.run(BOT.main())
+            check.assert_not_awaited()
+            self.assertIn("pending=1", output.read_text())
+            with (patch.dict(os.environ, BOT_STAGE="pending"), patch.object(BOT, "COMMANDS_ONLY", False)):
+                asyncio.run(BOT.main())
             check.assert_awaited_once()
             self.assertEqual(check.await_args.args[:4], ("Луцьк","Лесі Українки",[45],"2.2"))
             self.assertEqual(BOT.load_subscriber_state()["last_update_id"], 2)
