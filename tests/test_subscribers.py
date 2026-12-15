@@ -48,6 +48,30 @@ class SubscriberTests(unittest.TestCase):
             self.assertFalse(BOT.should_check_next_day(day, day, slots, later))
             self.assertIsNone(BOT.find_removed_nearest_event("2026-12-15|4.1|22:30-24:00", slots, day, later))
 
+    def test_queue_only_forms_and_private_delivery(self):
+        import base64
+        import json
+        self.assertEqual(set(BOT.profiles.QUEUE_STREETS), set(BOT.profiles.QUEUES))
+        for q in BOT.profiles.QUEUES:
+            code = base64.urlsafe_b64encode(q.encode()).decode()
+            for msg in ({"text": "/start q_" + code}, {"web_app_data": {"data": json.dumps({"queue":q})}}):
+                self.assertEqual(BOT.profiles.parse_choice(msg), BOT.profiles.queue_only(q))
+        BOT.ensure_subscriber_state()
+        with patch.object(BOT, "telegram_send"):
+            asyncio.run(BOT.handle_private(42, {"text":"4.2"}))
+        self.assertEqual(BOT.subscriber_location(42), BOT.profiles.queue_only("4.2"))
+        day = datetime.now(BOT.TZ).date() + timedelta(days=1)
+        days = [(day, {"4.2":["22:30-24:00"], "4.1":["11:00-12:00"]}, "now")]
+        with (patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=days)),
+              patch.object(BOT, "telegram_send") as send):
+            asyncio.run(BOT.check_once(pending_only=True))
+            send.assert_called_once()
+            uid, body = send.call_args.args
+            self.assertEqual(uid, 42)
+            self.assertIn("22:30–24:00", body)
+            for wrong in ("Рівненська", "11:00", "📍", "Луцьк"):
+                self.assertNotIn(wrong, body)
+
     def test_all_queues_and_encoded_start(self):
         import base64
         for queue in BOT.profiles.QUEUES:

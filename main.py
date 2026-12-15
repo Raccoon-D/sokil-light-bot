@@ -259,6 +259,9 @@ def load_subscriber_state():
                 continue
             town = str(location.get("town", "")).strip()[:80]
             street = str(location.get("street", "")).strip()[:100]
+            if town == street == "" and location.get("queue") in profiles.QUEUES:
+                clean_locations[str(raw_id)] = profiles.queue_only(location["queue"])
+                continue
             if town and street:
                 clean_locations[str(raw_id)] = {"town": town, "street": street}
                 if "queue" in location:
@@ -676,7 +679,7 @@ async def send_due_reminders(events, now=None, recipient_ids=None, shared_locati
         message = (
             f"⏰ НАГАДУВАННЯ · {format_uk_date(start.date())}\n"
             f"За графіком відключення має початися о {start:%H:%M}.\n"
-            f"📍 {town} · {street} · черга {queue}\n"
+            f"{address_line(town, street)}🔌 Черга {queue}\n"
             f"Початок може зміститися; перевір актуальний графік."
         )
 
@@ -761,13 +764,13 @@ async def handle_private(chat_id, message):
     elif cmd == "/test":
         await reply("✅ Тест успішний. Зв’язок працює.")
     elif cmd in {"/start", "/subscribe"} and not loc:
-        await prompt({"step": "queue"}, "Ви підписалися на сповіщення ⚡\nВідкрий «Налаштувати графік» або надішли одним рядком\n4.2, Луцьк, Лесі Українки\n\nДо вибору адреси графіки не надходитимуть.")
+        await prompt({"step": "queue"}, "Ви підписалися на сповіщення ⚡\nВідкрий «Налаштувати графік» або надішли номер черги, наприклад 4.2. Можна також вказати адресу\n4.2, Луцьк, Лесі Українки\n\nДо вибору адреси графіки не надходитимуть.")
     elif cmd in {"/status", "/menu", "/start", "/subscribe", "/help"}:
         stamp = state["last_check"].get(key)
         details = profiles.describe(loc)
         if loc and stamp:
             details += f"\n🕒 {stamp}"
-        await reply(details + "\n\nНатисни «Налаштувати графік» або надішли чергу, місто й вулицю через кому.")
+        await reply(details + "\n\nНатисни «Налаштувати графік» або напиши лише номер черги, наприклад 4.2.")
     elif cmd == "/cancel":
         state["setup"].pop(key, None)
         save_subscriber_state(state)
@@ -778,11 +781,11 @@ async def handle_private(chat_id, message):
         await prompt({"step": "queue"}, "Вибери чергу або напиши її номер.")
     elif text.replace(",", ".") in profiles.QUEUES:
         queue = text.replace(",", ".")
-        address = setup if step == "queue" and setup.get("street") else loc
+        address = setup if step == "queue" and setup.get("street") else None
         if address:
             await choose({"town": address["town"], "street": address["street"], "queue": queue})
         else:
-            await prompt({"step": "town", "queue": queue}, "Введи місто або село.")
+            await choose(profiles.queue_only(queue))
     elif not cmd and step == "town" and profiles.address(text, True):
         await prompt({"step": "street", "town": profiles.address(text, True), "queue": setup.get("queue")},
                      "Введи вулицю без «вул.» і номера будинку.")
@@ -793,7 +796,7 @@ async def handle_private(chat_id, message):
         else:
             await prompt(dict(new, step="queue"), "Вибери чергу.")
     elif text:
-        await reply("Відкрий форму або надішли дані в такому форматі\n4.2, Луцьк, Лесі Українки")
+        await reply("Надішли номер черги (наприклад 4.2) або вкажи адресу\n4.2, Луцьк, Лесі Українки")
 
 
 async def handle_telegram_update(update):
@@ -1417,6 +1420,10 @@ def end_label(start, end):
     return "24:00" if end.date() > start.date() and end.time() == time.min else end.strftime("%H:%M")
 
 
+def address_line(town, street):
+    return f"📍 {town} · вул. {street}\n" if town and street else ""
+
+
 def format_styled_message(schedule_date, events, houses, source_updated_at="не вказано", today=None, removed_event=None, route=None):
     town, street, queue = route or (TOWN_NAME, STREET_NAME, CURRENT_QUEUE)
     today = today or datetime.now(TZ).date()
@@ -1438,7 +1445,7 @@ def format_styled_message(schedule_date, events, houses, source_updated_at="не
 
     return (
         f"{change_notice}{headline}\n"
-        f"📍 {town} · вул. {street}\n"
+        f"{address_line(town, street)}"
         f"🔌 Черга {queue} · {format_uk_date(schedule_date)}\n\n"
         f"🔴 Час відключень\n{times_block}\n\n"
         f"🕓 Джерело оновлено: {source_updated_at}\n"
@@ -1454,7 +1461,7 @@ def format_cancellation_message(schedule_date, source_updated_at="не вказ�
         removed_notice = f"Найближче відключення {removed_start:%H:%M}–{end_label(removed_start, removed_end)} скасовано.\n\n"
     return (
         f"✅ ГРАФІК ЗМІНИВСЯ\n"
-        f"📍 {town} · вул. {street}\n"
+        f"{address_line(town, street)}"
         f"🔌 Черга {queue} · {format_uk_date(schedule_date)}\n\n"
         f"{removed_notice}"
         f"У новому графіку заплановані відключення більше не зазначені.\n\n"
@@ -1521,15 +1528,19 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
     previous_signature = previous_schedule(load_state(), location_key)
     logging.info("Перевіряю графік для групи підписників.")
     if selected_queue:
-        key = (town_name, street_name)
+        queue_only = not town_name and not street_name
+        key = ("Луцьк", profiles.QUEUE_STREETS[selected_queue]) if queue_only else (town_name, street_name)
         if cache is None:
             cache = {}
         if key not in cache:
-            cache[key] = await fetch_site_data(town_name, street_name, personal=True)
+            cache[key] = await fetch_site_data(*key, personal=True)
         now = datetime.now(TZ)
         days = cache[key]
         chosen = pick_schedule(days, selected_queue, previous_signature, now)
         if not chosen:
+            if queue_only:
+                await choice_notice(recipient_ids, f"Чергу {selected_queue} збережено. Підтвердженого графіка поки немає. Перевірю ще раз під час наступного оновлення.")
+                return "немає даних"
             options = sorted({q for _, groups, _ in days for q in groups})
             if options:
                 await choice_notice(recipient_ids, f"Для цієї адреси знайдено інші черги — {', '.join(options)}. "
