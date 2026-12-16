@@ -15,7 +15,7 @@ on:
         type: boolean
         default: false
 
-# All ten schedules acquire the same lock here. Keep only the newest pending run.
+# All schedules acquire the same lock here. Keep only the newest pending run.
 concurrency:
   group: energy-bot-shared-state
   cancel-in-progress: false
@@ -34,24 +34,36 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
+      - name: Check active host
+        id: host
+        run: |
+          if [[ -e bot-host.txt ]]; then
+            echo "phone=1" >> "$GITHUB_OUTPUT"
+            echo "Telegram is handled by the owner's Android phone."
+          fi
       - uses: actions/setup-python@v5
+        if: steps.host.outputs.phone != '1'
         with:
           python-version: "3.11"
 
       - name: Configure shared state
+        if: steps.host.outputs.phone != '1'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git ls-files --error-unmatch state.json subscribers.enc
 
       - name: Decide whether to prepare the browser
+        if: steps.host.outputs.phone != '1'
         id: plan
         run: python action_state.py
 
       - name: Install Telegram dependencies
+        if: steps.host.outputs.phone != '1'
         run: python -m pip install -r requirements-telegram.txt
 
       - name: Read Telegram choices first
+        if: steps.host.outputs.phone != '1'
         id: telegram
         run: BOT_COMMANDS_ONLY=1 python main.py
         env:
@@ -62,24 +74,24 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
 
       - name: Install system dependencies
-        if: steps.plan.outputs.mode == 'full' || steps.telegram.outputs.pending == '1'
+        if: steps.host.outputs.phone != '1' && (steps.plan.outputs.mode == 'full' || steps.telegram.outputs.pending == '1')
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb libgtk-3-0 libdbus-glib-1-2 libnss3 \
             libasound2t64 libatk-bridge2.0-0 libcups2 fonts-liberation
 
       - name: Install browser dependencies
-        if: steps.plan.outputs.mode == 'full' || steps.telegram.outputs.pending == '1'
+        if: steps.host.outputs.phone != '1' && (steps.plan.outputs.mode == 'full' || steps.telegram.outputs.pending == '1')
         run: python -m pip install -r requirements.txt
 
       - name: Fetch Camoufox browser
-        if: steps.plan.outputs.mode == 'full' || steps.telegram.outputs.pending == '1'
+        if: steps.host.outputs.phone != '1' && (steps.plan.outputs.mode == 'full' || steps.telegram.outputs.pending == '1')
         run: camoufox fetch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run bot
-        if: steps.plan.outputs.mode == 'full' || steps.telegram.outputs.pending == '1'
+        if: steps.host.outputs.phone != '1' && (steps.plan.outputs.mode == 'full' || steps.telegram.outputs.pending == '1')
         run: xvfb-run -a python main.py
         env:
           BOT_STAGE: ${{ steps.plan.outputs.mode == 'full' && 'full' || 'pending' }}

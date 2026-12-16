@@ -1,0 +1,46 @@
+name: Telegram host
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        type: choice
+        description: "Де працюватиме бот? Перед поверненням на GitHub зупини службу на телефоні."
+        required: true
+        options: [phone, github]
+
+concurrency:
+  group: energy-bot-shared-state
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  switch:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Switch host without editing subscribers
+        env:
+          HOST: ${{ inputs.host }}
+        run: |
+          set -euo pipefail
+          if [[ "$HOST" == phone ]]; then
+            if [[ -e bot-host.txt ]]; then echo "Already on Android"; exit 0; fi
+            test -s subscribers.enc
+            printf 'phone %s %s\n' "$(git rev-parse HEAD)" "$GITHUB_RUN_ID" > bot-host.txt
+            git add bot-host.txt
+          elif [[ "$HOST" == github ]]; then
+            if [[ ! -e bot-host.txt ]]; then echo "Already on GitHub"; exit 0; fi
+            git rm -- bot-host.txt
+          else
+            exit 1
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Switch Telegram host to $HOST [skip ci]"
+          git push origin HEAD:refs/heads/main
