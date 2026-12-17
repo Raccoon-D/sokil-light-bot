@@ -229,7 +229,6 @@ class SubscriberTests(unittest.TestCase):
         BOT.SUBSCRIBERS_FILE = root / "subscribers.enc"
         BOT.BOT_TOKEN = "123456789:fake-test-token"
         BOT.CHAT_ID = "111222333"
-        BOT.REMINDER_GRACE_SECONDS = 900
 
     def tearDown(self):
         self.temp_dir.cleanup()
@@ -426,6 +425,73 @@ class SubscriberTests(unittest.TestCase):
             asyncio.run(BOT.send_due_reminders([event], now=now))
         self.assertEqual(send.call_count, 1)
         self.assertIn("НАГАДУВАННЯ", send.call_args.args[1])
+
+    def check_personal_schedule(self, hour, minute, intervals):
+        now = datetime(2026, 12, 17, hour, minute, tzinfo=BOT.TZ)
+        days = [(now.date(), {"1.2": [intervals]}, "17-12-2026 17:00")]
+        with (
+            patch.object(BOT, "datetime", wraps=datetime) as clock,
+            patch.object(BOT, "SHARED_DEDUPE_KEY", "k" * 32),
+            patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=days)),
+            patch.object(BOT, "telegram_send") as send,
+        ):
+            clock.now.return_value = now
+            asyncio.run(BOT.check_once())
+            self.assertTrue(all(call.args[0] == 42 for call in send.call_args_list))
+            return [call.args[1] for call in send.call_args_list]
+
+    def test_shortened_outage_is_a_change_and_only_new_start_is_reminded(self):
+        BOT.CHAT_ID = ""
+        BOT.set_subscriber_location(42, "Любомль", "Весняна", "1.2")
+        check = self.check_personal_schedule
+        check(16, 0, "18:00-20:00")
+        update, = check(17, 57, "19:30-20:00")
+        self.assertNotIn("СКАСОВАНО", update)
+        self.assertIn("ЧАС ВІДКЛЮЧЕННЯ ЗМІНЕНО", update)
+        self.assertIn("18:00–20:00", update)
+        self.assertIn("19:30–20:00", update)
+        self.assertEqual(check(18, 47, "19:30-20:00"), [])
+        self.assertEqual(check(18, 59, "19:30-20:00"), [])
+        reminder, = check(19, 0, "19:30-20:00")
+        self.assertIn("НАГАДУВАННЯ", reminder)
+        self.assertIn("19:30–20:00", reminder)
+        self.assertNotIn("18:00", reminder)
+        self.assertEqual(check(19, 10, "19:30-20:00"), [])
+
+    def test_cancel_then_restore_notifies_before_reminding(self):
+        BOT.CHAT_ID = ""
+        BOT.set_subscriber_location(42, "Любомль", "Весняна", "1.2")
+        check = self.check_personal_schedule
+        check(16, 0, "18:00-20:00")
+        cancelled, = check(17, 31, "—")
+        self.assertIn("скасовано", cancelled)
+        self.assertEqual(check(17, 40, "—"), [])
+        restored, reminder = check(17, 45, "18:00-20:00")
+        self.assertIn("18:00–20:00", restored)
+        self.assertIn("НАГАДУВАННЯ", reminder)
+        self.assertEqual(check(17, 50, "18:00-20:00"), [])
+        cancelled, = check(17, 55, "—")
+        self.assertIn("скасовано", cancelled)
+
+    def test_moved_split_and_extended_intervals_are_not_cancellations(self):
+        now = datetime(2026, 12, 17, 16, 0, tzinfo=BOT.TZ)
+        previous = "2026-12-17|1.2|18:00-20:00"
+        for hours in ("18:00-21:00", "21:00-24:00", "18:00-18:30 19:30-20:00"):
+            with self.subTest(hours=hours):
+                events = BOT.selected_events(now.date(), [hours])
+                self.assertIsNone(BOT.find_removed_nearest_event(previous, events, now.date(), now))
+
+    def test_failed_schedule_update_does_not_send_a_standalone_reminder(self):
+        BOT.CHAT_ID = ""
+        BOT.set_subscriber_location(42, "Любомль", "Весняна", "1.2")
+        check = self.check_personal_schedule
+        check(16, 0, "18:00-20:00")
+        check(17, 0, "—")
+        with patch.object(BOT, "_send_to_subscriber", new=AsyncMock(return_value="failed")):
+            self.assertEqual(check(17, 35, "18:00-20:00"), [])
+        restored, reminder = check(17, 40, "18:00-20:00")
+        self.assertIn("18:00–20:00", restored)
+        self.assertIn("НАГАДУВАННЯ", reminder)
 
     def test_removed_nearest_future_outage_is_detected_and_explained(self):
         day = date(2026, 12, 3)
