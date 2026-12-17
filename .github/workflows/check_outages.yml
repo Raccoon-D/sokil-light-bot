@@ -99,6 +99,5 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SHARED_DEDUPE_KEY: ${{ secrets.SHARED_DEDUPE_KEY }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
-          REMINDER_GRACE_SECONDS: "900"
           BOT_SYNC_STATE: "1"
           RUN_ONCE: "1"

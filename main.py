@@ -48,7 +48,6 @@ SYNC_STATE = os.getenv("BOT_SYNC_STATE") == "1"
 RUN_ONCE = os.getenv("RUN_ONCE", "0").strip().lower() in {"1", "true", "yes"}
 CHECK_EVERY_SECONDS = int(os.getenv("CHECK_EVERY_SECONDS", "300"))
 REMINDER_MINUTES = 30
-REMINDER_GRACE_SECONDS = int(os.getenv("REMINDER_GRACE_SECONDS", "900"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -664,7 +663,11 @@ async def broadcast_to_subscribers(message, signature, photo_path=None, caption=
             shared_dedupe_key(kind, shared_location_key, chat_id, signature)
             if shared_location_key else None
         )
-        if shared_key and load_state().get("announced_deliveries", {}).get(shared_key) == signature:
+        # An old shared receipt for A must not hide A after A -> cancelled -> A.
+        last_delivery = state["deliveries"].get(str(chat_id), {})
+        if (shared_key and last_delivery.get("signature") in (None, signature)
+                and last_delivery.get("text_sent", True)
+                and load_state().get("announced_deliveries", {}).get(shared_key) == signature):
             skipped += 1
             logging.info("Дублікат сповіщення пропущено для підписника.")
             continue
@@ -696,12 +699,13 @@ async def broadcast_to_subscribers(message, signature, photo_path=None, caption=
     return {"sent": sent, "skipped": skipped, "failed": failed}
 
 
-async def send_due_reminders(events, now=None, recipient_ids=None, shared_location_key=None, route=None):
+async def send_due_reminders(events, now=None, recipient_ids=None, shared_location_key=None,
+                             route=None, schedule_signature=None):
     town, street, queue = route or (TOWN_NAME, STREET_NAME, CURRENT_QUEUE)
     now = now or datetime.now(TZ)
     all_subscribers = load_subscriber_state()["subscribers"]
     subscribers = all_subscribers if recipient_ids is None else [cid for cid in recipient_ids if cid in all_subscribers]
-    reminder_limit = timedelta(minutes=REMINDER_MINUTES, seconds=REMINDER_GRACE_SECONDS)
+    reminder_limit = timedelta(minutes=REMINDER_MINUTES)
 
     for start, end in events:
         until_start = start - now
@@ -711,7 +715,7 @@ async def send_due_reminders(events, now=None, recipient_ids=None, shared_locati
         reminder_key = f"{start.isoformat()}|{end.isoformat()}"
         message = (
             f"⏰ НАГАДУВАННЯ · {format_uk_date(start.date())}\n"
-            f"За графіком відключення має початися о {start:%H:%M}.\n"
+            f"Відключення за графіком: {start:%H:%M}–{end_label(start, end)}.\n"
             f"{address_line(town, street)}🔌 Черга {queue}\n"
             f"Початок може зміститися; перевір актуальний графік."
         )
@@ -725,6 +729,10 @@ async def send_due_reminders(events, now=None, recipient_ids=None, shared_locati
             if shared_key and load_state().get("announced_reminders", {}).get(shared_key) == reminder_key:
                 continue
             state = load_subscriber_state()
+            if schedule_signature is not None:
+                delivery = state["deliveries"].get(delivery_key, {})
+                if delivery.get("signature") != schedule_signature or not delivery.get("text_sent"):
+                    continue
             sent = state["reminders_sent"].get(delivery_key, [])
             if reminder_key in sent:
                 continue
@@ -1436,9 +1444,10 @@ async def fetch_site_data(town_name=None, street_name=None, *, personal=False, q
     return full_text, grids_shot, schedule_date
 
 
-def find_removed_nearest_event(previous_signature, current_events, schedule_date, now=None):
+def nearest_event_change(previous_signature, current_events, schedule_date, now=None):
+    """Return (cancelled slot, revised slot), using the old times for each notice."""
     if not previous_signature:
-        return None
+        return None, None
 
     parts = previous_signature.split("|")
     if len(parts) >= 5 and parts[2] == schedule_date.isoformat():
@@ -1446,7 +1455,7 @@ def find_removed_nearest_event(previous_signature, current_events, schedule_date
     elif len(parts) >= 3 and parts[0] == schedule_date.isoformat():
         interval_text = parts[2]
     else:
-        return None
+        return None, None
 
     now = now or datetime.now(TZ)
     previous_events = []
@@ -1459,12 +1468,22 @@ def find_removed_nearest_event(previous_signature, current_events, schedule_date
         previous_events.append((start, end))
 
     nearest = next((event for event in sorted(previous_events) if event[0] > now), None)
-    if nearest is None:
-        return None
+    if nearest is None or nearest in current_events:
+        return None, None
 
-    current_times = {(start.strftime("%H:%M"), end.strftime("%H:%M")) for start, end in current_events}
-    nearest_times = (nearest[0].strftime("%H:%M"), nearest[1].strftime("%H:%M"))
-    return None if nearest_times in current_times else nearest
+    # A changed start/end, a split or a new slot is a revision. Only report
+    # cancellation when what remains is unrelated and already in the old plan.
+    for start, end in current_events:
+        if end <= now:
+            continue
+        if (start < nearest[1] and end > nearest[0]) or (start, end) not in previous_events:
+            return None, nearest
+    return nearest, None
+
+
+def find_removed_nearest_event(previous_signature, current_events, schedule_date, now=None):
+    removed, _ = nearest_event_change(previous_signature, current_events, schedule_date, now)
+    return removed
 
 
 def end_label(start, end):
@@ -1475,7 +1494,8 @@ def address_line(town, street):
     return f"📍 {town} · вул. {street}\n" if town and street else ""
 
 
-def format_styled_message(schedule_date, events, houses, source_updated_at="не вказано", today=None, removed_event=None, route=None):
+def format_styled_message(schedule_date, events, houses, source_updated_at="не вказано",
+                          today=None, removed_event=None, route=None, revised_event=None):
     town, street, queue = route or (TOWN_NAME, STREET_NAME, CURRENT_QUEUE)
     today = today or datetime.now(TZ).date()
     if schedule_date == today + timedelta(days=1):
@@ -1487,7 +1507,13 @@ def format_styled_message(schedule_date, events, houses, source_updated_at="не
 
     times_block = "\n".join(f"• {s:%H:%M}–{end_label(s, e)}" for s, e in events)
     change_notice = ""
-    if removed_event is not None:
+    if revised_event is not None:
+        old_start, old_end = revised_event
+        change_notice = (
+            f"🕓 ЧАС ВІДКЛЮЧЕННЯ ЗМІНЕНО\n"
+            f"Було: {old_start:%H:%M}–{end_label(old_start, old_end)}\n\n"
+        )
+    elif removed_event is not None:
         removed_start, removed_end = removed_event
         change_notice = (
             f"✅ НАЙБЛИЖЧЕ ВІДКЛЮЧЕННЯ СКАСОВАНО\n"
@@ -1630,14 +1656,12 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
                      and subscriber_route(cid, current) == (town_name, street_name, selected_queue)]
     if not recipient_ids:
         return "немає одержувачів"
-    if not upcoming and not find_removed_nearest_event(previous_signature, events, schedule_date, now):
+    removed_event, revised_event = nearest_event_change(previous_signature, events, schedule_date, now)
+    if not upcoming and not removed_event:
         await choice_notice(recipient_ids, f"Для черги {current_queue} на {format_uk_date(schedule_date)} "
                             "у графіку немає майбутніх відключень.")
 
     if not events:
-        removed_event = find_removed_nearest_event(
-            previous_signature, [], schedule_date, now
-        )
         empty_signature = f"{schedule_date.isoformat()}|{current_queue}|none"
         active_prefix = f"{schedule_date.isoformat()}|{current_queue}|"
         had_active_schedule = (
@@ -1661,9 +1685,6 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
     intervals_sig = ",".join(f"{s:%H:%M}-{end_label(s, e)}" for s, e in events)
     signature = f"{schedule_date.isoformat()}|{current_queue}|{intervals_sig}"
 
-    removed_event = find_removed_nearest_event(
-        previous_signature, events, schedule_date, now
-    )
     if removed_event is not None:
         logging.info(
             "Найближче майбутнє відключення скасовано: %s–%s",
@@ -1685,7 +1706,8 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
         return
 
     msg = format_styled_message(
-        schedule_date, upcoming, [], source_updated_at, removed_event=removed_event, route=route
+        schedule_date, upcoming, [], source_updated_at, removed_event=removed_event,
+        route=route, revised_event=revised_event
     )
     if previous_signature == signature:
         logging.info("Розклад той самий; перевіряю лише невдалі надсилання.")
@@ -1700,7 +1722,8 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
     )
 
     save_location_signature(location_key, signature)
-    await send_due_reminders(upcoming, now=now, recipient_ids=recipient_ids, shared_location_key=location_key, route=route)
+    await send_due_reminders(upcoming, recipient_ids=recipient_ids, shared_location_key=location_key,
+                             route=route, schedule_signature=signature)
 
 
 async def check_once(pending_only=False):
