@@ -14,7 +14,9 @@ class ScheduleDays(list):
         if not queues:
             if capture_address:
                 try:
-                    self.images[day, None] = await capture_address(page)
+                    image = await capture_address(page)
+                    if image:
+                        self.images[day, None] = image
                 except Exception as exc:
                     logging.warning("Address screenshot unavailable (%s)", type(exc).__name__)
             return

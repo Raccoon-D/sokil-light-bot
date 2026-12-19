@@ -15,7 +15,6 @@ from zoneinfo import ZoneInfo
 import requests
 import profiles
 from schedule_images import ScheduleDays
-from tempfile import TemporaryDirectory
 from io import BytesIO
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
@@ -38,7 +37,6 @@ TZ = ZoneInfo("Europe/Kyiv")
 
 STATE_FILE = Path("state.json")
 SUBSCRIBERS_FILE = Path(os.getenv("SUBSCRIBERS_FILE", "subscribers.enc"))
-SHOT_GRIDS_FILE = Path("schedule_grids.png")
 
 PROXY_URL = os.getenv("PROXY_URL", "").strip() or None
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -382,7 +380,7 @@ def extract_update_stamp(page_text):
 def extract_schedule_date(page_text, fallback_date):
     match = re.search(
         r"ГПВ\s+на\s+(\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}-\d{1,2}-\d{1,2})",
-        page_text,
+        page_text, re.I,
     )
     if match:
         parsed = parse_date(match.group(1))
@@ -1134,77 +1132,68 @@ async def fill_address_in_frame(frame, page, preferred_date, fallback_date, town
     return False, selected_date
 
 
-async def _safe_clipped_shot(page, out_path, box):
-    if (
-        isinstance(box, dict)
-        and all(k in box for k in ("x", "y", "width", "height"))
-        and all(
-            isinstance(box[k], (int, float))
-            and box[k] == box[k]
-            and abs(box[k]) != float("inf")
-            for k in ("x", "y", "width", "height")
-        )
-        and box["width"] >= 150
-        and box["height"] >= 150
-    ):
-        x = max(0.0, float(box["x"]))
-        y = max(0.0, float(box["y"]))
-        w = max(150.0, min(1366.0 - x, float(box["width"])))
-        h = max(150.0, min(2200.0, float(box["height"])))
+async def graph_matches_day(section, day):
+    """The visible overview is loaded separately from the address search."""
+    charts = section.locator('iframe[src*="schedule_queues"]:visible')
+    if await charts.count() != 1:
+        return False
+    element = await charts.element_handle(timeout=2000)
+    frame = await element.content_frame()
+    if frame is None:
+        return False
+    title = await frame.locator("body").inner_text(timeout=2000)
+    # No guessing when the date is baked into a bitmap or several charts exist.
+    return (len(re.findall(r"ГПВ\s+на\b", title, re.I)) == 1
+            and extract_schedule_date(title, None) == day)
+
+
+async def checked_table(table, day, town, street, expected, *, narrow=False):
+    """Match the actual visible rows, including their date and hours, before capture."""
+    visible = await table.evaluate(
+        r"""table => Array.from(table.rows)
+            .filter(row => row.getClientRects().length && row.cells.length === 7)
+            .filter(row => /^[1-6]\.[12]$/.test(row.cells[4].innerText.trim()))
+            .map(row => [row.rowIndex, Array.from(row.cells,
+                c => c.innerText.replace(/\s+/g, ' ').trim()).join(' | ')])""", timeout=3000
+    )
+    if profiles.rows("\n".join(line for _, line in visible), town, street, day) != expected:
+        return False
+    if len(visible) == sum(map(len, expected.values())):
+        return True
+    if not narrow:
+        return False
+    # The site's substring search for Луцьк also returns Прилуцьке.
+    # Hide only unrelated rows in this browser view. Never edit dates or hours.
+    unrelated = [index for index, line in visible if not profiles.rows(line, town, street, day)]
+    await table.evaluate(
+        "(table, indices) => indices.forEach(i => table.rows[i].style.display = 'none')",
+        unrelated, timeout=3000,
+    )
+    return await checked_table(table, day, town, street, expected)
+
+
+async def capture_address_image(page, day, town, street, rows):
+    """Keep the official table even when the overview still shows a different day."""
+    if not rows:
+        return None
+    tables = page.locator("table:visible")
+    for i in range(await tables.count()):
+        table = tables.nth(i)
+        if not await checked_table(table, day, town, street, rows, narrow=True):
+            continue
+        section = table.locator("xpath=ancestor::div[.//iframe[contains(@src,'schedule_queues')]][1]")
         try:
-            await page.evaluate("(posY) => window.scrollTo(0, posY)", max(0.0, y - 40.0))
-            await page.wait_for_timeout(300)
-            await page.screenshot(path=str(out_path), clip={"x": x, "y": y, "width": w, "height": h})
-            if out_path.exists() and out_path.stat().st_size > 4000:
-                return
-        except Exception:
-            pass
-
-    await page.screenshot(path=str(out_path), full_page=False)
-
-
-async def capture_first_screenshot(page, out_path=SHOT_GRIDS_FILE):
-    await page.evaluate(
-        """() => {
-            ['header', 'nav', '.navbar', '.header', 'footer', '.footer', '.modal', '.accessibility-modal', '[class*="cookie" i]', '[id*="cookie" i]']
-                .forEach(sel => document.querySelectorAll(sel).forEach(el => { el.style.display = 'none'; }));
-        }"""
-    )
-    await page.set_viewport_size({"width": 1366, "height": 2200})
-    grid_box = await page.evaluate(
-        """() => {
-            let minY = Infinity, maxBottom = -Infinity, minX = Infinity, maxRight = -Infinity;
-            for (const el of document.querySelectorAll('h1, h2, h3, h4, div, p, section, table, img, canvas')) {
-                const txt = el.innerText || '';
-                const r = el.getBoundingClientRect();
-                if (!Number.isFinite(r.x) || !Number.isFinite(r.y) || r.width < 100 || r.height < 20) continue;
-                const isGrid = txt.includes('ГПВ на') || (r.width >= 450 && r.height >= 200);
-                if (!isGrid) continue;
-                minY = Math.min(minY, r.top + window.scrollY);
-                maxBottom = Math.max(maxBottom, r.bottom + window.scrollY);
-                minX = Math.min(minX, r.left + window.scrollX);
-                maxRight = Math.max(maxRight, r.right + window.scrollX);
-            }
-            if (!Number.isFinite(minX) || !Number.isFinite(minY) || !Number.isFinite(maxRight) || !Number.isFinite(maxBottom) || maxBottom <= minY) {
-                return null;
-            }
-            return {
-                x: Math.max(0, minX - 15),
-                y: Math.max(0, minY - 25),
-                width: Math.max(600, (maxRight - minX) + 30),
-                height: Math.max(450, (maxBottom - minY) + 40),
-            };
-        }"""
-    )
-    await _safe_clipped_shot(page, out_path, grid_box)
-    return out_path
-
-
-async def capture_address_image(page):
-    # Copy before navigating to another date or opening another subscriber's address.
-    with TemporaryDirectory() as folder:
-        path = await capture_first_screenshot(page, Path(folder) / "address.png")
-        return path.read_bytes()
+            if await section.count() and await graph_matches_day(section, day):
+                shot = await section.screenshot(timeout=6000)
+                if (await graph_matches_day(section, day)
+                        and await checked_table(table, day, town, street, rows)):
+                    return shot
+        except Exception as exc:
+            logging.warning("Огляд недоступний, перевіряю таблицю (%s).", type(exc).__name__)
+        shot = await table.screenshot(timeout=5000)
+        if await checked_table(table, day, town, street, rows):
+            return shot
+    return None
 
 
 def upcoming_events(events, now=None):
@@ -1364,77 +1353,60 @@ async def fetch_site_data(town_name=None, street_name=None, *, personal=False, q
         await close_accessibility_modal(page)
 
         full_text = await collect_page_text(page)
-        schedule_date = extract_schedule_date(
-            full_text, selected_schedule_date or today
-        )
+        # Only the dated address rows confirm a search. The independent overview
+        # and the "Оновлено" timestamp can legitimately refer to another day.
+        schedule_date = selected_schedule_date or today
+        rows = profiles.rows(full_text, town_name, street_name, schedule_date)
+        if not rows and schedule_date == today:
+            tomorrow_rows = profiles.rows(full_text, town_name, street_name, tomorrow)
+            if tomorrow_rows:
+                schedule_date, rows = tomorrow, tomorrow_rows
+
         if personal:
-            # Use the same public form and browser for all queues on this street.
-            # The table date is authoritative even if the general page shows tomorrow.
             days = ScheduleDays()
 
-            async def record(day, rows, text):
-                # Sometimes the header already shows tomorrow above today's filtered table.
-                capture = capture_address_image if extract_schedule_date(text, day) == day else None
-                await days.record(page, day, rows, extract_update_stamp(text), queue_images,
+            async def record(day, groups, text):
+                async def capture(view):
+                    return await capture_address_image(view, day, town_name, street_name, groups)
+
+                await days.record(page, day, groups, extract_update_stamp(text), queue_images,
                                   selected_events, capture)
 
             if selected_frame is not None:
-                day = selected_schedule_date or schedule_date
-                rows = profiles.rows(full_text, town_name, street_name, day)
                 if rows:
-                    await record(day, rows, full_text)
-                if day == today:
+                    await record(schedule_date, rows, full_text)
+                if schedule_date == today:
                     future = await fetch_address_schedule_for_date(page, tomorrow, town_name, street_name)
-                    rows = profiles.rows(future or "", town_name, street_name, tomorrow)
-                    if rows:
-                        await record(tomorrow, rows, future)
+                    future_rows = profiles.rows(future or "", town_name, street_name, tomorrow)
+                    if future_rows:
+                        await record(tomorrow, future_rows, future)
             return days
 
-        queue_for_address = extract_queue_for_address(full_text, town_name, street_name)
-        events = extract_events(full_text, schedule_date, queue_for_address)
+        # Save the original address screenshot before a second search navigates
+        # away. A failed lookup for tomorrow must never supply today's image.
+        async def address_shot(day, groups):
+            try:
+                return await capture_address_image(page, day, town_name, street_name, groups)
+            except Exception as exc:
+                logging.warning("Знімок таблиці недоступний (%s).", type(exc).__name__)
+                return None
+
+        grids_shot = await address_shot(schedule_date, rows)
         now = datetime.now(TZ)
-
-        if (
-            selected_frame is not None
-            and schedule_date == today
-            and should_check_next_day(schedule_date, today, events, now)
-        ):
-            pending_cancellation = find_removed_nearest_event(
-                previous_schedule(load_state(), location_id(town_name, street_name)),
-                events, schedule_date, now
+        if selected_frame is not None and schedule_date == today and len(rows) <= 1:
+            events = selected_events(today, next(iter(rows.values()), []))
+            pending_cancellation = rows and find_removed_nearest_event(
+                previous_schedule(load_state(), location_id(town_name, street_name)), events, today, now
             )
-            if pending_cancellation is None:
-                # The address submission navigates to a results page that has no date selector.
-                # Reopen the original form before switching to tomorrow.
-                next_text = await fetch_address_schedule_for_date(page, tomorrow, town_name, street_name)
-                if next_text:
-                    next_schedule_date = extract_schedule_date(next_text, tomorrow)
-                    if (
-                        has_filtered_target_context(next_text, town_name, street_name)
-                        and next_schedule_date == tomorrow
-                    ):
-                        full_text = next_text
-                        schedule_date = next_schedule_date
-                        logging.info(
-                            "На сьогодні не залишилося актуальних відключень; перевірено графік на: %s",
-                            schedule_date.isoformat(),
-                        )
-                    else:
-                        logging.warning(
-                            "Не вдалося підтвердити графік на наступну дату; залишаю сьогоднішній результат."
-                        )
-                else:
-                    logging.info("На формі джерела дата на завтра поки недоступна.")
-            else:
-                logging.info(
-                    "Спершу надсилаю зміну сьогоднішнього графіка; наступну дату перевірю наступним запуском."
-                )
+            if should_check_next_day(schedule_date, today, events, now) and not pending_cancellation:
+                future = await fetch_address_schedule_for_date(page, tomorrow, town_name, street_name)
+                future_rows = profiles.rows(future or "", town_name, street_name, tomorrow)
+                if len(future_rows) == 1:
+                    full_text, schedule_date, rows = future, tomorrow, future_rows
+                    grids_shot = await address_shot(tomorrow, rows)
 
-        try:
-            grids_shot = await capture_first_screenshot(page)
-        except Exception as e:
-            logging.error("Не вдалося зробити 1-й скріншот (%s).", type(e).__name__)
-            grids_shot = None
+        if not rows:
+            return "", None, schedule_date
     finally:
         try:
             await browser.__aexit__(None, None, None)
@@ -1499,9 +1471,9 @@ def format_styled_message(schedule_date, events, houses, source_updated_at="не
     town, street, queue = route or (TOWN_NAME, STREET_NAME, CURRENT_QUEUE)
     today = today or datetime.now(TZ).date()
     if schedule_date == today + timedelta(days=1):
-        headline = "📅 ГРАФІК НА ЗАВТРА ВЖЕ ОПУБЛІКОВАНО"
+        headline = "🔔 ГРАФІК НА ЗАВТРА ВЖЕ ОПУБЛІКОВАНО"
     elif schedule_date > today:
-        headline = f"📅 ОПУБЛІКОВАНО ГРАФІК НА {format_uk_date(schedule_date)}"
+        headline = f"🔔 ОПУБЛІКОВАНО ГРАФІК НА {format_uk_date(schedule_date)}"
     else:
         headline = "⚡️ ВІДКЛЮЧЕННЯ СВІТЛА"
 
@@ -1640,10 +1612,17 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
                                                        "Cloudflare", "Ray ID:", "Verify you are human")):
             return "джерело недоступне"
         now = datetime.now(TZ)
-        current_queue = extract_queue_for_address(text, town_name, street_name)
-        if current_queue is None:
-            return "чергу не підтверджено"
-        events = extract_events(text, schedule_date, current_queue)
+        groups = profiles.rows(text, town_name, street_name, schedule_date)
+        if groups:
+            if len(groups) != 1:
+                return "чергу не підтверджено"
+            current_queue, lines = next(iter(groups.items()))
+            events = selected_events(schedule_date, lines)
+        else:
+            current_queue = extract_queue_for_address(text, town_name, street_name)
+            if current_queue is None:
+                return "чергу не підтверджено"
+            events = extract_events(text, schedule_date, current_queue)
         source_updated_at = extract_update_stamp(text)
         if not events and not has_filtered_target_context(text, town_name, street_name):
             return "немає даних"

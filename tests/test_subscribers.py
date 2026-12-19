@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import os
 import sys
 import tempfile
 import types
@@ -30,6 +31,78 @@ SPEC.loader.exec_module(BOT)
 
 
 class SubscriberTests(unittest.TestCase):
+    def test_address_table_date_wins_over_overview_and_update_time(self):
+        from unittest.mock import MagicMock
+        now = datetime(2026, 12, 17, 22, 17, tzinfo=BOT.TZ)
+        day = date(2026, 12, 18)
+        text = ("ГПВ на 17.12.2026\nОновлено: 17-12-2026 22:00\n"
+                "Ковельський | Любомль | Весняна | 1 | 1.2 | 2026-12-18 | 17:00-20:00")
+        page = MagicMock(frames=[object()], goto=AsyncMock(), wait_for_timeout=AsyncMock())
+        ctx = MagicMock(new_page=AsyncMock(return_value=page))
+        with (
+            patch.object(BOT, "datetime", wraps=datetime) as clock,
+            patch.object(BOT, "launch_browser_context", AsyncMock(return_value=(MagicMock(), ctx))),
+            patch.object(BOT, "solve_captcha", AsyncMock(return_value=True)),
+            patch.object(BOT, "close_accessibility_modal", AsyncMock()),
+            patch.object(BOT, "fill_address_in_frame", AsyncMock(return_value=(True, day))),
+            patch.object(BOT, "collect_page_text", AsyncMock(return_value=text)),
+            patch.object(BOT, "capture_address_image", AsyncMock(return_value=b"table18")) as capture,
+        ):
+            clock.now.return_value = now
+            days = asyncio.run(BOT.fetch_site_data("Любомль", "Весняна", personal=True))
+            chosen, events, updated = BOT.pick_schedule(days, "1.2", "", now)
+            self.assertEqual((chosen, updated), (day, "17-12-2026 22:00"))
+            self.assertEqual(events, BOT.selected_events(day, ["17:00-20:00"]))
+            self.assertEqual(days.images, {(day, None): b"table18"})
+            _, photo, date_used = asyncio.run(BOT.fetch_site_data("Любомль", "Весняна"))
+            self.assertEqual((photo, date_used), (b"table18", day))
+            self.assertEqual([c.args[1] for c in capture.await_args_list], [day, day])
+
+    @unittest.skipUnless(os.getenv("TEST_SCHEDULE_BROWSER"), "Requires Playwright and Chrome")
+    def test_official_screenshot_excludes_wrong_or_unreadable_overview(self):
+        from playwright.async_api import async_playwright
+
+        async def verify():
+            day = date(2026, 12, 18)
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(channel="chrome")
+                page = await browser.new_page()
+                # Reproduce the separate desktop/mobile frames above the address table.
+                await page.set_content("""
+                    <div class="container">
+                      <iframe src="/schedule_queues" srcdoc="ГПВ на 17.12.2026"></iframe>
+                      <iframe hidden src="/schedule_queues" srcdoc="ГПВ на 18.12.2026"></iframe>
+                      <p>Оновлено: 17-12-2026 22:00</p>
+                      <table><tr><td>Ковельський</td><td>Любомль</td><td>Весняна</td>
+                        <td>1</td><td>1.2</td><td>2026-12-18</td><td>17:00-20:00<br></td>
+                      </tr></table>
+                    </div>""")
+                text = await BOT.collect_page_text(page)
+                rows = BOT.profiles.rows(text, "Любомль", "Весняна", day)
+                self.assertEqual(rows, {"1.2": ["17:00-20:00"]})
+
+                async def capture():
+                    return await BOT.capture_address_image(page, day, "Любомль", "Весняна", rows)
+
+                table = await page.locator("table").screenshot()
+                self.assertEqual(await capture(), table)
+                await page.locator("table").evaluate("""table => {
+                    const extra = table.rows[0].cloneNode(true);
+                    extra.cells[1].innerText = 'Інше місто';
+                    table.tBodies[0].appendChild(extra);
+                }""")
+                self.assertEqual(await capture(), table)
+                chart = page.frame_locator("iframe:visible").locator("body")
+                await chart.evaluate("el => el.innerText = ''")
+                self.assertEqual(await capture(), table)
+                await chart.evaluate("el => el.innerText = 'ГПВ на 18.12.2026'")
+                self.assertEqual(await capture(), await page.locator(".container").screenshot())
+                await page.locator("td").nth(5).evaluate("el => el.innerText = '2026-12-17'")
+                self.assertIsNone(await capture())
+                await browser.close()
+
+        asyncio.run(verify())
+
     def test_full_day_at_0632_including_2400_in_legacy_and_selected(self):
         day = date(2026, 12, 15)
         text = ("ГПВ на 15.12.2026\nКовельський | Сокіл | Молодіжна | 8 | 4.1 | "
@@ -405,7 +478,9 @@ class SubscriberTests(unittest.TestCase):
         message = BOT.format_styled_message(
             day, [(start, end)], ["1", "2"], "02.12.2026 21:00", today=date(2026, 12, 2)
         )
-        self.assertIn("📅 ГРАФІК НА ЗАВТРА ВЖЕ ОПУБЛІКОВАНО", message)
+        self.assertIn("🔔 ГРАФІК НА ЗАВТРА ВЖЕ ОПУБЛІКОВАНО", message)
+        self.assertIn("3 грудня 2026", message)
+        self.assertNotIn("📅", message)
         self.assertIn("10:00–12:00", message)
         self.assertIn("Джерело оновлено: 02.12.2026 21:00", message)
 
