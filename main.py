@@ -1147,17 +1147,29 @@ async def graph_matches_day(section, day):
             and extract_schedule_date(title, None) == day)
 
 
-async def checked_table(table, day, town, street, expected):
+async def checked_table(table, day, town, street, expected, *, narrow=False):
     """Match the actual visible rows, including their date and hours, before capture."""
-    lines = await table.evaluate(
+    visible = await table.evaluate(
         r"""table => Array.from(table.rows)
             .filter(row => row.getClientRects().length && row.cells.length === 7)
-            .map(row => Array.from(row.cells, c => c.innerText.replace(/\s+/g, ' ').trim()))
-            .filter(cells => /^[1-6]\.[12]$/.test(cells[4]))
-            .map(cells => cells.join(' | '))""", timeout=3000
+            .filter(row => /^[1-6]\.[12]$/.test(row.cells[4].innerText.trim()))
+            .map(row => [row.rowIndex, Array.from(row.cells,
+                c => c.innerText.replace(/\s+/g, ' ').trim()).join(' | ')])""", timeout=3000
     )
-    return (len(lines) == sum(map(len, expected.values()))
-            and profiles.rows("\n".join(lines), town, street, day) == expected)
+    if profiles.rows("\n".join(line for _, line in visible), town, street, day) != expected:
+        return False
+    if len(visible) == sum(map(len, expected.values())):
+        return True
+    if not narrow:
+        return False
+    # The site's substring search for Луцьк also returns Прилуцьке.
+    # Hide only unrelated rows in this browser view. Never edit dates or hours.
+    unrelated = [index for index, line in visible if not profiles.rows(line, town, street, day)]
+    await table.evaluate(
+        "(table, indices) => indices.forEach(i => table.rows[i].style.display = 'none')",
+        unrelated, timeout=3000,
+    )
+    return await checked_table(table, day, town, street, expected)
 
 
 async def capture_address_image(page, day, town, street, rows):
@@ -1167,7 +1179,7 @@ async def capture_address_image(page, day, town, street, rows):
     tables = page.locator("table:visible")
     for i in range(await tables.count()):
         table = tables.nth(i)
-        if not await checked_table(table, day, town, street, rows):
+        if not await checked_table(table, day, town, street, rows, narrow=True):
             continue
         section = table.locator("xpath=ancestor::div[.//iframe[contains(@src,'schedule_queues')]][1]")
         try:
