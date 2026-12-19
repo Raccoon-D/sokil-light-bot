@@ -86,6 +86,12 @@ class SubscriberTests(unittest.TestCase):
 
                 table = await page.locator("table").screenshot()
                 self.assertEqual(await capture(), table)
+                await page.locator("table").evaluate("""table => {
+                    const extra = table.rows[0].cloneNode(true);
+                    extra.cells[1].innerText = 'Інше місто';
+                    table.tBodies[0].appendChild(extra);
+                }""")
+                self.assertEqual(await capture(), table)
                 chart = page.frame_locator("iframe:visible").locator("body")
                 await chart.evaluate("el => el.innerText = ''")
                 self.assertEqual(await capture(), table)
