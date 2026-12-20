@@ -6,9 +6,13 @@ import tempfile
 import types
 import unittest
 from datetime import date, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from PIL import Image
+
+import schedule_images as cards
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,20 +50,17 @@ class SubscriberTests(unittest.TestCase):
             patch.object(BOT, "close_accessibility_modal", AsyncMock()),
             patch.object(BOT, "fill_address_in_frame", AsyncMock(return_value=(True, day))),
             patch.object(BOT, "collect_page_text", AsyncMock(return_value=text)),
-            patch.object(BOT, "capture_address_image", AsyncMock(return_value=b"table18")) as capture,
         ):
             clock.now.return_value = now
             days = asyncio.run(BOT.fetch_site_data("Любомль", "Весняна", personal=True))
             chosen, events, updated = BOT.pick_schedule(days, "1.2", "", now)
             self.assertEqual((chosen, updated), (day, "17-12-2026 22:00"))
             self.assertEqual(events, BOT.selected_events(day, ["17:00-20:00"]))
-            self.assertEqual(days.images, {(day, None): b"table18"})
-            _, photo, date_used = asyncio.run(BOT.fetch_site_data("Любомль", "Весняна"))
-            self.assertEqual((photo, date_used), (b"table18", day))
-            self.assertEqual([c.args[1] for c in capture.await_args_list], [day, day])
+            _, date_used = asyncio.run(BOT.fetch_site_data("Любомль", "Весняна"))
+            self.assertEqual(date_used, day)
 
     @unittest.skipUnless(os.getenv("TEST_SCHEDULE_BROWSER"), "Requires Playwright and Chrome")
-    def test_official_screenshot_excludes_wrong_or_unreadable_overview(self):
+    def test_official_table_excludes_wrong_or_unreadable_overview(self):
         from playwright.async_api import async_playwright
 
         async def verify():
@@ -81,24 +82,21 @@ class SubscriberTests(unittest.TestCase):
                 rows = BOT.profiles.rows(text, "Любомль", "Весняна", day)
                 self.assertEqual(rows, {"1.2": ["17:00-20:00"]})
 
-                async def capture():
-                    return await BOT.capture_address_image(page, day, "Любомль", "Весняна", rows)
-
-                table = await page.locator("table").screenshot()
-                self.assertEqual(await capture(), table)
+                # Only the address table supplies the date and hours to the renderer.
                 await page.locator("table").evaluate("""table => {
                     const extra = table.rows[0].cloneNode(true);
                     extra.cells[1].innerText = 'Інше місто';
+                    extra.cells[6].innerText = '07:00-11:00';
                     table.tBodies[0].appendChild(extra);
                 }""")
-                self.assertEqual(await capture(), table)
                 chart = page.frame_locator("iframe:visible").locator("body")
-                await chart.evaluate("el => el.innerText = ''")
-                self.assertEqual(await capture(), table)
-                await chart.evaluate("el => el.innerText = 'ГПВ на 18.12.2026'")
-                self.assertEqual(await capture(), await page.locator(".container").screenshot())
+                for title in ("ГПВ на 17.12.2026", "", "ГПВ на 18.12.2026"):
+                    await chart.evaluate("(el, title) => el.innerText = title", title)
+                    text = await BOT.collect_page_text(page)
+                    self.assertEqual(BOT.profiles.rows(text, "Любомль", "Весняна", day), rows)
                 await page.locator("td").nth(5).evaluate("el => el.innerText = '2026-12-17'")
-                self.assertIsNone(await capture())
+                text = await BOT.collect_page_text(page)
+                self.assertFalse(BOT.profiles.rows(text, "Любомль", "Весняна", day))
                 await browser.close()
 
         asyncio.run(verify())
@@ -130,57 +128,81 @@ class SubscriberTests(unittest.TestCase):
         BOT.set_subscriber_location(20, "", "", "4.2")
         BOT.set_subscriber_location(30, "", "", "4.1")
 
-        async def fetch(town, name, *, personal, queue_images=None):
-            days = BOT.ScheduleDays()
-            days.append((day, rows, "now"))
-            if queue_images:
-                self.assertEqual(queue_images, {"4.1", "4.2"})
-                for q in queue_images:
-                    days.images[day, q] = q.encode()
-            else:
-                days.images[day, None] = b"full"
-                days.images[day - timedelta(days=1), None] = b"wrong day"
-            return days
-
-        with (patch.object(BOT, "fetch_site_data", new=AsyncMock(side_effect=fetch)) as lookup,
+        with (patch.object(BOT, "fetch_site_data", AsyncMock(return_value=[(day, rows, "now")])) as lookup,
+              patch.object(BOT, "render_schedule", wraps=BOT.render_schedule) as render,
               patch.object(BOT, "telegram_send_photo") as send):
             asyncio.run(BOT.check_once(pending_only=True))
-            self.assertEqual(lookup.await_count, 2)
-            self.assertEqual({c.args[0]: c.args[1] for c in send.call_args_list},
-                             {10: b"full", 20: b"4.2", 30: b"4.1"})
-            for call in send.call_args_list:
-                self.assertEqual(street in call.args[2], call.args[0] == 10)
+            lookup.assert_awaited_once_with("Луцьк", street, personal=True)
+            self.assertEqual(send.call_count, 3)
+            self.assertEqual(len({c.args[1] for c in send.call_args_list}), 3)
+            for delivered, rendered in zip(send.call_args_list, render.call_args_list):
+                cid, png, caption = delivered.args
+                self.assertIn(cid, {10, 20, 30})
+                self.assertEqual(street in caption, cid == 10)
+                self.assertEqual(rendered.args[0], day)
+                self.assertEqual(rendered.args[2][:2], ("Луцьк", street) if cid == 10 else ("",""))
+                self.assertEqual(rendered.args[2][2], "4.1" if cid == 30 else "4.2")
+                self.assertIn("11:00–12:00" if cid == 30 else "22:30–24:00", caption)
+                self.assertTrue(rendered.kwargs["tomorrow"])
+                with Image.open(BytesIO(png)) as image:
+                    self.assertEqual((image.format, image.width), ("PNG", 1200))
+                    image.verify()
 
-    def test_queue_screenshot_contains_only_requested_hours_and_no_lookup_address(self):
-        from unittest.mock import MagicMock
-        day = date(2026, 12, 16)
-        view, page = MagicMock(), MagicMock()
-        page.context.new_page = AsyncMock(return_value=view)
-        view.set_content = AsyncMock()
-        view.locator.return_value.screenshot = AsyncMock(return_value=b"queue")
-        view.close = AsyncMock()
-        capture = AsyncMock()
-        days = BOT.ScheduleDays()
-        rows = {"4.1": ["11:00-12:00"], "4.2": ["06:00-08:30", "22:30-24:00"]}
-        asyncio.run(days.record(page, day, rows, "now", {"4.2"}, BOT.selected_events, capture))
-        markup = view.set_content.await_args.args[0]
-        for match in ("16.12.2026", "Черга 4.2", "22:30–24:00", "06:00–08:30"):
-            self.assertIn(match, markup)
-        for wrong in ("Рівненська", "11:00", "Черга 4.1"):
-            self.assertNotIn(wrong, markup)
-        capture.assert_not_awaited()
-        self.assertEqual(days.images, {(day, "4.2"): b"queue"})
-        view.close.assert_awaited_once()
+    def test_card_daily_balance_midnight_and_icons(self):
+        day = date(2026, 12, 15)
+        events = BOT.selected_events(day, ["06:00-08:30 11:00-13:00 17:30-20:00 22:00-24:00"])
+        ranges = cards.slots(day, events)
+        self.assertEqual(cards.outage_minutes(ranges), 540)
+        self.assertEqual(cards.outage_minutes(ranges + [(360, 450)]), 540)
+        self.assertEqual(cards.hm(ranges[-1][1]), "24:00")
+        overnight = cards.slots(day, BOT.selected_events(day, ["22:30-01:00"]))
+        self.assertEqual(cards.hm(overnight[0][1]), "01:00")
+        self.assertEqual(cards.outage_minutes(overnight), 90)
+        self.assertEqual(cards.duration(150), "2 год 30 хв")
+        self.assertEqual(cards.duration(30), "30 хв")
+        self.assertEqual(cards.stamp_label("14-12-2026 22:00"), "Оновлено 14.12 о 22:00")
+        with self.assertRaises(ValueError):
+            cards.slots(day + timedelta(days=1), events)
+        with patch.object(cards, "icon", wraps=cards.icon) as icons:
+            args = (day, BOT.format_uk_date(day), ("Любомль", "Весняна", "1.2"), events)
+            full = BOT.render_schedule(*args, events, "14-12-2026 22:00")
+            self.assertEqual([call.args[1] for call in icons.call_args_list], [6,11,17,22])
+            partial = BOT.render_schedule(*args, events[2:], "15-12-2026 15:00", changed=True)
+        self.assertGreater(Image.open(BytesIO(full)).height, Image.open(BytesIO(partial)).height)
 
-    def test_failed_capture_keeps_data_and_rejected_image_falls_back_to_text(self):
-        day = date(2026, 12, 16)
-        days = BOT.ScheduleDays()
-        rows = {"4.2": ["22:30-24:00"]}
-        asyncio.run(days.record(None, day, rows, "now", None, BOT.selected_events,
-                                AsyncMock(side_effect=TimeoutError())))
-        self.assertEqual(days, [(day, rows, "now")])
-        self.assertFalse(days.images)
+    def test_long_address_wrap_and_confirmed_cancellation(self):
+        town, street = "Великий населений пункт " * 3, "Довга назва вулиці " * 5
+        self.assertGreater(len(cards.address_lines(town, street)), 1)
+        self.assertNotIn("Луцьк", cards.address_lines("", ""))
+        day = date(2026, 12, 15)
+        card = BOT.render_schedule(day, BOT.format_uk_date(day), (town,street,"1.1"), [], [], "не вказано")
+        Image.open(BytesIO(card)).verify()
+
+    def test_legacy_route_sends_one_photo_and_no_repeated_render(self):
         BOT.ensure_subscriber_state()
+        day = datetime.now(BOT.TZ).date() + timedelta(days=1)
+        text = f"ГПВ на 17.12.2026\nРайон | Сокіл | Молодіжна | 1 | 4.1 | {day} | 17:00-20:00"
+        with (patch.object(BOT, "fetch_site_data", AsyncMock(return_value=(text, day))),
+              patch.object(BOT, "render_schedule", wraps=BOT.render_schedule) as render,
+              patch.object(BOT, "telegram_send_photo") as photo):
+            for _ in range(2):
+                asyncio.run(BOT.check_once())
+            photo.assert_called_once()
+            render.assert_called_once()
+            self.assertEqual(render.call_args.args[2], ("Сокіл", "Молодіжна", "4.1"))
+            self.assertIn(BOT.format_uk_date(day), photo.call_args.args[2])
+
+    def test_render_error_and_rejected_image_fall_back_to_text(self):
+        day = datetime.now(BOT.TZ).date() + timedelta(days=1)
+        BOT.ensure_subscriber_state()
+        BOT.set_subscriber_location(42, "", "", "4.2")
+        days = [(day, {"4.2": ["22:30-24:00"]}, "now")]
+        with (patch.object(BOT, "fetch_site_data", AsyncMock(return_value=days)),
+              patch.object(BOT, "render_schedule", side_effect=OSError()),
+              patch.object(BOT, "telegram_send") as send):
+            asyncio.run(BOT.check_once(pending_only=True))
+            send.assert_called_once()
+            self.assertIn("22:30–24:00", send.call_args.args[1])
         error = ValueError()
         error.response = types.SimpleNamespace(status_code=400)
         with (patch.object(BOT, "telegram_send_photo", side_effect=error),
@@ -204,10 +226,10 @@ class SubscriberTests(unittest.TestCase):
         day = datetime.now(BOT.TZ).date() + timedelta(days=1)
         days = [(day, {"4.2":["22:30-24:00"], "4.1":["11:00-12:00"]}, "now")]
         with (patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=days)),
-              patch.object(BOT, "telegram_send") as send):
+              patch.object(BOT, "telegram_send_photo") as send):
             asyncio.run(BOT.check_once(pending_only=True))
             send.assert_called_once()
-            uid, body = send.call_args.args
+            uid, _, body = send.call_args.args
             self.assertEqual(uid, 42)
             self.assertIn("22:30–24:00", body)
             for wrong in ("Рівненська", "11:00", "📍", "Луцьк"):
@@ -258,12 +280,12 @@ class SubscriberTests(unittest.TestCase):
         self.assertFalse(BOT.set_subscriber_location(10, "Луцьк", "Лесі Українки", "1.1"))
         with (
             patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=[(day, groups, "now")])) as fetch,
-            patch.object(BOT, "telegram_send") as send,
+            patch.object(BOT, "telegram_send_photo") as send,
         ):
             asyncio.run(BOT.check_once(pending_only=True))
             asyncio.run(BOT.check_once(pending_only=True))
             fetch.assert_awaited_once_with("Луцьк", "Лесі Українки", personal=True)
-            messages = {call.args[0]:call.args[1] for call in send.call_args_list}
+            messages = {call.args[0]:call.args[2] for call in send.call_args_list}
             self.assertEqual(set(messages), {10,20})
             self.assertIn("08:30–10:30", messages[10])
             self.assertNotIn("22:30", messages[10])
@@ -362,14 +384,14 @@ class SubscriberTests(unittest.TestCase):
         with (
             patch.object(BOT, "SHARED_DEDUPE_KEY", "k" * 32),
             patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=[(day, groups, "now")])),
-            patch.object(BOT, "telegram_send") as send,
+            patch.object(BOT, "telegram_send_photo") as send,
         ):
             for street, expected in [("Перша", 1), ("Друга", 2), ("Перша", 3), ("Перша", 3)]:
                 BOT.set_subscriber_location(10, "Луцьк", street, "1.1")
                 asyncio.run(BOT.check_once(pending_only=True))
                 self.assertEqual(send.call_count, expected)
                 self.assertEqual(send.call_args.args[0], 10)
-                self.assertIn(street, send.call_args.args[1])
+                self.assertIn(street, send.call_args.args[2])
 
     def test_new_runner_respects_receipts_and_sends_changed_hours(self):
         BOT.ensure_subscriber_state()
@@ -509,6 +531,7 @@ class SubscriberTests(unittest.TestCase):
             patch.object(BOT, "SHARED_DEDUPE_KEY", "k" * 32),
             patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=days)),
             patch.object(BOT, "telegram_send") as send,
+            patch.object(BOT, "telegram_send_photo", side_effect=lambda cid, png, body: send(cid, body)),
         ):
             clock.now.return_value = now
             asyncio.run(BOT.check_once())
@@ -614,7 +637,7 @@ class SubscriberTests(unittest.TestCase):
             "Оновлено: 02.12.2026 21:00"
         )
         with (
-            patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=(page_text, Path("none.png"), day))),
+            patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=(page_text, day))),
             patch.object(BOT, "extract_events", return_value=[]),
             patch.object(BOT, "extract_houses", return_value=[]),
             patch.object(BOT, "broadcast_to_subscribers", new=AsyncMock()) as broadcast,
@@ -655,6 +678,7 @@ class SubscriberTests(unittest.TestCase):
         with (patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=days)),
               patch.object(BOT, "SHARED_DEDUPE_KEY", "k"*32),
               patch.object(BOT.asyncio, "sleep", new=AsyncMock()),
+              patch.object(BOT, "render_schedule", return_value=None),
               patch.object(BOT, "telegram_send", side_effect=[ConnectionError(), ConnectionError(), None]) as send):
             asyncio.run(BOT.check_once(pending_only=True))
             self.assertEqual([c.args[0] for c in send.call_args_list], [10,10,20])

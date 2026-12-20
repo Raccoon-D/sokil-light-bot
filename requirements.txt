@@ -1,3 +1,4 @@
 -r requirements-telegram.txt
 camoufox[geoip]
 camoufox-captcha
+Pillow>=11.3,<15
