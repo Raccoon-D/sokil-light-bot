@@ -14,7 +14,6 @@ from zoneinfo import ZoneInfo
 
 import requests
 import profiles
-from schedule_images import ScheduleDays
 from io import BytesIO
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
@@ -1132,70 +1131,6 @@ async def fill_address_in_frame(frame, page, preferred_date, fallback_date, town
     return False, selected_date
 
 
-async def graph_matches_day(section, day):
-    """The visible overview is loaded separately from the address search."""
-    charts = section.locator('iframe[src*="schedule_queues"]:visible')
-    if await charts.count() != 1:
-        return False
-    element = await charts.element_handle(timeout=2000)
-    frame = await element.content_frame()
-    if frame is None:
-        return False
-    title = await frame.locator("body").inner_text(timeout=2000)
-    # No guessing when the date is baked into a bitmap or several charts exist.
-    return (len(re.findall(r"ГПВ\s+на\b", title, re.I)) == 1
-            and extract_schedule_date(title, None) == day)
-
-
-async def checked_table(table, day, town, street, expected, *, narrow=False):
-    """Match the actual visible rows, including their date and hours, before capture."""
-    visible = await table.evaluate(
-        r"""table => Array.from(table.rows)
-            .filter(row => row.getClientRects().length && row.cells.length === 7)
-            .filter(row => /^[1-6]\.[12]$/.test(row.cells[4].innerText.trim()))
-            .map(row => [row.rowIndex, Array.from(row.cells,
-                c => c.innerText.replace(/\s+/g, ' ').trim()).join(' | ')])""", timeout=3000
-    )
-    if profiles.rows("\n".join(line for _, line in visible), town, street, day) != expected:
-        return False
-    if len(visible) == sum(map(len, expected.values())):
-        return True
-    if not narrow:
-        return False
-    # The site's substring search for Луцьк also returns Прилуцьке.
-    # Hide only unrelated rows in this browser view. Never edit dates or hours.
-    unrelated = [index for index, line in visible if not profiles.rows(line, town, street, day)]
-    await table.evaluate(
-        "(table, indices) => indices.forEach(i => table.rows[i].style.display = 'none')",
-        unrelated, timeout=3000,
-    )
-    return await checked_table(table, day, town, street, expected)
-
-
-async def capture_address_image(page, day, town, street, rows):
-    """Keep the official table even when the overview still shows a different day."""
-    if not rows:
-        return None
-    tables = page.locator("table:visible")
-    for i in range(await tables.count()):
-        table = tables.nth(i)
-        if not await checked_table(table, day, town, street, rows, narrow=True):
-            continue
-        section = table.locator("xpath=ancestor::div[.//iframe[contains(@src,'schedule_queues')]][1]")
-        try:
-            if await section.count() and await graph_matches_day(section, day):
-                shot = await section.screenshot(timeout=6000)
-                if (await graph_matches_day(section, day)
-                        and await checked_table(table, day, town, street, rows)):
-                    return shot
-        except Exception as exc:
-            logging.warning("Огляд недоступний, перевіряю таблицю (%s).", type(exc).__name__)
-        shot = await table.screenshot(timeout=5000)
-        if await checked_table(table, day, town, street, rows):
-            return shot
-    return None
-
-
 def upcoming_events(events, now=None):
     now = now or datetime.now(TZ)
     return [(start, end) for start, end in events if end > now]
@@ -1289,7 +1224,7 @@ async def launch_browser_context(kwargs, proxy_cfg):
         return browser, await browser.__aenter__()
 
 
-async def fetch_site_data(town_name=None, street_name=None, *, personal=False, queue_images=None):
+async def fetch_site_data(town_name=None, street_name=None, *, personal=False):
     town_name = town_name or TOWN_NAME
     street_name = street_name or STREET_NAME
     today = datetime.now(TZ).date()
@@ -1363,35 +1298,17 @@ async def fetch_site_data(town_name=None, street_name=None, *, personal=False, q
                 schedule_date, rows = tomorrow, tomorrow_rows
 
         if personal:
-            days = ScheduleDays()
-
-            async def record(day, groups, text):
-                async def capture(view):
-                    return await capture_address_image(view, day, town_name, street_name, groups)
-
-                await days.record(page, day, groups, extract_update_stamp(text), queue_images,
-                                  selected_events, capture)
-
+            days = []
             if selected_frame is not None:
                 if rows:
-                    await record(schedule_date, rows, full_text)
+                    days.append((schedule_date, rows, extract_update_stamp(full_text)))
                 if schedule_date == today:
                     future = await fetch_address_schedule_for_date(page, tomorrow, town_name, street_name)
                     future_rows = profiles.rows(future or "", town_name, street_name, tomorrow)
                     if future_rows:
-                        await record(tomorrow, future_rows, future)
+                        days.append((tomorrow, future_rows, extract_update_stamp(future)))
             return days
 
-        # Save the original address screenshot before a second search navigates
-        # away. A failed lookup for tomorrow must never supply today's image.
-        async def address_shot(day, groups):
-            try:
-                return await capture_address_image(page, day, town_name, street_name, groups)
-            except Exception as exc:
-                logging.warning("Знімок таблиці недоступний (%s).", type(exc).__name__)
-                return None
-
-        grids_shot = await address_shot(schedule_date, rows)
         now = datetime.now(TZ)
         if selected_frame is not None and schedule_date == today and len(rows) <= 1:
             events = selected_events(today, next(iter(rows.values()), []))
@@ -1403,17 +1320,16 @@ async def fetch_site_data(town_name=None, street_name=None, *, personal=False, q
                 future_rows = profiles.rows(future or "", town_name, street_name, tomorrow)
                 if len(future_rows) == 1:
                     full_text, schedule_date, rows = future, tomorrow, future_rows
-                    grids_shot = await address_shot(tomorrow, rows)
 
         if not rows:
-            return "", None, schedule_date
+            return "", schedule_date
     finally:
         try:
             await browser.__aexit__(None, None, None)
         except Exception:
             pass
 
-    return full_text, grids_shot, schedule_date
+    return full_text, schedule_date
 
 
 def nearest_event_change(previous_signature, current_events, schedule_date, now=None):
@@ -1572,7 +1488,13 @@ async def choice_notice(recipients, message):
             await _reply_to_user(chat_id, message, with_menu=True)
 
 
-async def check_location(town_name, street_name, recipient_ids, selected_queue=None, cache=None, image_plan=None):
+def render_schedule(*args, **kwargs):
+    # Inbox-only runs don't need image dependencies.
+    from schedule_images import render_card
+    return render_card(*args, **kwargs)
+
+
+async def check_location(town_name, street_name, recipient_ids, selected_queue=None, cache=None):
     location_key = location_id(town_name, street_name, selected_queue)
     previous_signature = previous_schedule(load_state(), location_key)
     logging.info("Перевіряю графік для групи підписників.")
@@ -1581,14 +1503,11 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
         key = ("Луцьк", profiles.QUEUE_STREETS[selected_queue]) if queue_only else (town_name, street_name)
         if cache is None:
             cache = {}
-        cache_key = (key, queue_only)
-        if cache_key not in cache:
-            options = {}
-            if queue_only:
-                options["queue_images"] = (image_plan or {}).get(key[1], {selected_queue})
-            cache[cache_key] = await fetch_site_data(*key, personal=True, **options)
+        # Only the raw rows are shared. Rendering happens after queue selection.
+        if key not in cache:
+            cache[key] = await fetch_site_data(*key, personal=True)
         now = datetime.now(TZ)
-        days = cache[cache_key]
+        days = cache[key]
         chosen = pick_schedule(days, selected_queue, previous_signature, now)
         if not chosen:
             if queue_only:
@@ -1604,10 +1523,8 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
             return "немає даних"
         schedule_date, events, source_updated_at = chosen
         current_queue = selected_queue
-        image_key = (schedule_date, selected_queue if queue_only else None)
-        grids_shot = getattr(days, "images", {}).get(image_key)
     else:
-        text, grids_shot, schedule_date = await fetch_site_data(town_name, street_name)
+        text, schedule_date = await fetch_site_data(town_name, street_name)
         if not text.strip() or any(k in text for k in ("Триває перевірка безпеки", "Трохи зачекайте",
                                                        "Cloudflare", "Ray ID:", "Verify you are human")):
             return "джерело недоступне"
@@ -1636,6 +1553,30 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
     if not recipient_ids:
         return "немає одержувачів"
     removed_event, revised_event = nearest_event_change(previous_signature, events, schedule_date, now)
+
+    async def send_schedule(message, signature):
+        # Render once per route, and only if a subscriber needs this version.
+        receipts = current.get("deliveries", {})
+
+        def delivered(cid):
+            last = receipts.get(str(cid), {})
+            return last.get("signature") == signature and last.get("text_sent")
+
+        picture = None
+        if len(message) <= 950 and not all(delivered(cid) for cid in recipient_ids):
+            try:
+                picture = await asyncio.to_thread(
+                    render_schedule, schedule_date, format_uk_date(schedule_date), route,
+                    events, upcoming, source_updated_at,
+                    tomorrow=schedule_date == now.date() + timedelta(days=1),
+                    changed=bool(removed_event or revised_event),
+                )
+            except Exception as exc:
+                logging.warning("Надсилаю графік текстом, картка недоступна (%s).", type(exc).__name__)
+        return await broadcast_to_subscribers(
+            message, signature, picture, recipient_ids=recipient_ids, shared_location_key=location_key
+        )
+
     if not upcoming and not removed_event:
         await choice_notice(recipient_ids, f"Для черги {current_queue} на {format_uk_date(schedule_date)} "
                             "у графіку немає майбутніх відключень.")
@@ -1649,11 +1590,9 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
         )
         cancelled = had_active_schedule and (schedule_date != now.date() or removed_event is not None)
         if cancelled:
-            await broadcast_to_subscribers(
+            await send_schedule(
                 format_cancellation_message(schedule_date, source_updated_at, removed_event, route=route),
                 f"{empty_signature}|cancelled",
-                recipient_ids=recipient_ids,
-                shared_location_key=location_key,
             )
             logging.info("Графік для цієї черги більше не має відключень; надіслав повідомлення про оновлення.")
         else:
@@ -1676,7 +1615,7 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
             message = format_cancellation_message(
                 schedule_date, source_updated_at, removed_event, route=route
             )
-            await broadcast_to_subscribers(message, signature, recipient_ids=recipient_ids, shared_location_key=location_key)
+            await send_schedule(message, signature)
         else:
             logging.info("На сьогодні залишилися лише минулі інтервали; повторне застаріле сповіщення пропускаю.")
             save_location_signature(location_key, signature)
@@ -1691,15 +1630,7 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
     if previous_signature == signature:
         logging.info("Розклад той самий; перевіряю лише невдалі надсилання.")
 
-    await broadcast_to_subscribers(
-        msg,
-        signature,
-        grids_shot,
-        f"Графік ГПВ | {format_uk_date(schedule_date)}",
-        recipient_ids=recipient_ids,
-        shared_location_key=location_key,
-    )
-
+    await send_schedule(msg, signature)
     save_location_signature(location_key, signature)
     await send_due_reminders(upcoming, recipient_ids=recipient_ids, shared_location_key=location_key,
                              route=route, schedule_signature=signature)
@@ -1715,14 +1646,10 @@ async def check_once(pending_only=False):
         if pending_only and not needs_check(state, chat_id):
             continue
         groups.setdefault(route, []).append(chat_id)
-    image_plan = {}
-    for town, street, queue in groups:
-        if not town and not street and queue:
-            image_plan.setdefault(profiles.QUEUE_STREETS[queue], set()).add(queue)
     for route, recipients in groups.items():
         town, street, queue = route
         try:
-            result = await check_location(town, street, recipients, queue, cache, image_plan) or "перевірка виконана"
+            result = await check_location(town, street, recipients, queue, cache) or "перевірка виконана"
         except Exception as e:
             logging.error("Не вдалося перевірити графік (%s).", type(e).__name__)
             result = "помилка перевірки"
