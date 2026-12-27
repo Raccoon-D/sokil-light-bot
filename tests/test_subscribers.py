@@ -328,6 +328,58 @@ class SubscriberTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
+    def test_failed_lookup_retries_before_regular_routes_without_repeating_notice(self):
+        BOT.ensure_subscriber_state()
+        BOT.set_subscriber_location(999999999, "Сокіл", "Молодіжна", "4.1")
+        with (patch.object(BOT, "check_location", new=AsyncMock(side_effect=[TimeoutError(), None, TimeoutError(), None])) as check,
+              patch.object(BOT, "_reply_to_user", new=AsyncMock()) as notice):
+            asyncio.run(BOT.check_once())
+            self.assertEqual(check.await_args_list[0].args[2], [999999999])
+            self.assertTrue(BOT.has_pending_checks())
+            asyncio.run(BOT.check_once(pending_only=True))
+            self.assertFalse(BOT.has_pending_checks())
+            notice.assert_awaited_once()
+            BOT.set_subscriber_location(999999999, "Сокіл", "Молодіжна", "4.1")
+            self.assertTrue(BOT.has_pending_checks())
+            asyncio.run(BOT.check_once(pending_only=True))
+            self.assertFalse(BOT.has_pending_checks())
+
+    def test_late_choice_checked_in_same_run_and_no_other_recipient(self):
+        BOT.ensure_subscriber_state()
+        updates = [{"update_id": 7, "message":{"chat":{"id": 45,"type":"private"},
+                    "text":"4.1, Сокіл, Молодіжна"}}]
+        with (patch.object(BOT, "telegram_get_updates", side_effect=[[], updates]),
+              patch.object(BOT, "_reply_to_user", new=AsyncMock()),
+              patch.object(BOT, "check_location", new=AsyncMock(return_value=None)) as check):
+            asyncio.run(BOT.run_action_checks(pending_only=False))
+            self.assertEqual(check.await_count, 2)
+            self.assertEqual(check.await_args.args[:4], ("Сокіл", "Молодіжна", [45], "4.1"))
+
+    def test_relay_provisions_only_after_both_authenticated_probes(self):
+        relay = BOT.relay
+        token = "fake-private-value"
+        with (patch.object(relay, "telegram", side_effect=[{"url": ""},True,{"url":relay.HOOK}]) as api,
+              patch.object(relay, "post", return_value={"saved":True,"activate":True,"ready":True}),
+              patch.object(relay.requests, "post") as hook):
+            hook.return_value.status_code = 200
+            hook.return_value.json.return_value = {"ready":True}
+            relay.sync(token, [])
+            self.assertNotIn(token, str(hook.call_args))
+            self.assertEqual(api.call_args_list[1].args[1], "setWebhook")
+            self.assertFalse(api.call_args_list[1].kwargs["drop_pending_updates"])
+            self.assertNotEqual(relay.credential(token, "worker"), relay.credential(token, "telegram"))
+        with (patch.object(relay, "telegram", return_value={"url": ""}) as api,
+              patch.object(relay, "post", return_value={"saved":True,"activate":False,"ready":True})):
+            relay.sync(token, [])
+            api.assert_called_once_with(token, "getWebhookInfo")
+
+    def test_relay_only_syncs_public_fields_and_ignores_unconfirmed_intervals(self):
+        with patch.object(BOT, "RELAY_RUN", True), patch.object(BOT, "PUBLIC_ROWS", {}):
+            BOT.record_public(date(2026,12,27), {"4.1":["14:30-18:00"], "1.1":[""], "2.1":["?"]},
+                              "27-12-2026 15:00")
+            self.assertEqual(list(BOT.PUBLIC_ROWS.values()), [
+                {"date":"2026-12-27", "queue":"4.1", "stamp":"27-12-2026 15:00", "times":[["14:30","18:00"]]}])
+
     def test_queued_run_skips_three_minutes_but_checks_after_fifteen_minutes(self):
         now = datetime(2026, 12, 15, 10, 17, tzinfo=BOT.TZ)
         with patch.object(BOT, "datetime") as clock, patch.object(BOT, "publish") as publish:
