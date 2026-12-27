@@ -57,7 +57,16 @@ def read_inbox(token, offset):
     if disabled() and url:
         telegram(token, "deleteWebhook", drop_pending_updates=False)
         webhook_active = False
-    if not url:
+    if not webhook_active:
+        if disabled():
+            # Telegram cannot replay messages that the webhook already accepted.
+            # Drain those before advancing the polling cursor past them.
+            try:
+                updates = post(token, "inbox", {"offset": offset})["updates"]
+                if updates:
+                    return updates
+            except Exception as error:
+                logging.warning("Could not drain the relay during rollback (%s).", type(error).__name__)
         return None
     if info.get("last_error_date"):
         logging.warning("Telegram reports a webhook error at %s, pending=%s",
