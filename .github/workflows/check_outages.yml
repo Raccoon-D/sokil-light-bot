@@ -1,6 +1,9 @@
 name: Energy Bot
 
 on:
+  push:
+    branches: [main]
+    paths: ['bot-relay-ready.txt']
   schedule:
     - cron: "3 * * * *"
   workflow_dispatch:
@@ -28,7 +31,7 @@ jobs:
     permissions:
       contents: write
     env:
-      FORCE_CHECK: ${{ github.event_name == 'workflow_dispatch' && inputs.force_check && '1' || '0' }}
+      FORCE_CHECK: ${{ (github.event_name == 'push' || inputs.force_check) && '1' || '0' }}
     steps:
       # A queued event's SHA can predate the preceding run's delivery receipts.
       - uses: actions/checkout@v4
@@ -98,6 +101,5 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SHARED_DEDUPE_KEY: ${{ secrets.SHARED_DEDUPE_KEY }}
-          PROXY_URL: ${{ secrets.PROXY_URL }}
           BOT_SYNC_STATE: "1"
           RUN_ONCE: "1"
