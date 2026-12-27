@@ -355,6 +355,29 @@ class SubscriberTests(unittest.TestCase):
             self.assertEqual(check.await_count, 2)
             self.assertEqual(check.await_args.args[:4], ("Сокіл", "Молодіжна", [45], "4.1"))
 
+    def test_switch_during_lookup_skips_old_card_and_dispatches_latest_choice_only(self):
+        BOT.CHAT_ID = ""
+        BOT.ensure_subscriber_state()
+        BOT.set_subscriber_location(47, "", "", "1.2")
+        day = datetime.now(BOT.TZ).date() + timedelta(days=1)
+        event = {"update_id":9, "message":{"chat":{"id":47,"type":"private"},
+                 "from":{"id":47}, "text":"4.1, Сокіл, Молодіжна", "_quick_reply":True}}
+        with (patch.object(BOT, "RELAY_RUN", True), patch.object(BOT.relay, "webhook_active", True),
+              patch.object(BOT.relay, "sync"),
+              patch.object(BOT.relay, "read_inbox", side_effect=[[], [event], [], []]),
+              patch.object(BOT, "_reply_to_user", new=AsyncMock()) as reply,
+              patch.object(BOT, "fetch_site_data", new=AsyncMock(side_effect=[
+                  [(day, {"1.2":["18:00-21:30"]}, "now")],
+                  [(day, {"4.1":["14:30-18:00"]}, "now")]])),
+              patch.object(BOT,"telegram_send_photo") as photo):
+            asyncio.run(BOT.run_action_checks(pending_only=True))
+            reply.assert_not_awaited()
+            photo.assert_called_once()
+            self.assertEqual(photo.call_args.args[0],47)
+            self.assertIn("14:30–18:00", photo.call_args.args[2])
+            self.assertNotIn("21:30", photo.call_args.args[2])
+            self.assertFalse(BOT.has_pending_checks())
+
     def test_relay_provisions_only_after_both_authenticated_probes(self):
         relay = BOT.relay
         token = "fake-private-value"
@@ -372,6 +395,15 @@ class SubscriberTests(unittest.TestCase):
               patch.object(relay, "post", return_value={"saved":True,"activate":False,"ready":True})):
             relay.sync(token, [])
             api.assert_called_once_with(token, "getWebhookInfo")
+
+    def test_rollback_drains_accepted_messages_before_polling(self):
+        relay = BOT.relay
+        with (patch.object(relay, "disabled", return_value=True),
+              patch.object(relay, "telegram", side_effect=[{"url":relay.HOOK},True,{"url":""}]) as api,
+              patch.object(relay, "post", side_effect=[{"updates":[{"update_id":7}]},{"updates":[]}])):
+            self.assertEqual(relay.read_inbox("fake", 7), [{"update_id":7}])
+            self.assertFalse(api.call_args_list[1].kwargs["drop_pending_updates"])
+            self.assertIsNone(relay.read_inbox("fake", 8))
 
     def test_relay_only_syncs_public_fields_and_ignores_unconfirmed_intervals(self):
         with patch.object(BOT, "RELAY_RUN", True), patch.object(BOT, "PUBLIC_ROWS", {}):
