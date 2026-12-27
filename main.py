@@ -1284,7 +1284,7 @@ async def fetch_site_data(town_name=None, street_name=None, *, personal=False):
     tomorrow = today + timedelta(days=1)
     kwargs = {
         "headless": True,
-        "geoip": True,
+        "geoip": bool(PROXY_URL),
         "locale": "uk-UA",
         "os": "windows",
         "i_know_what_im_doing": True,

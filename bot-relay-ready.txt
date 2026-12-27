@@ -1,0 +1,2 @@
+Instant queue replies enabled after the authenticated service and fresh times are verified.
+Create bot-relay-off.txt on main to restore polling before rolling back bot code.
