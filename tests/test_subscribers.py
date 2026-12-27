@@ -359,7 +359,7 @@ class SubscriberTests(unittest.TestCase):
         relay = BOT.relay
         token = "fake-private-value"
         with (patch.object(relay, "telegram", side_effect=[{"url": ""},True,{"url":relay.HOOK}]) as api,
-              patch.object(relay, "post", return_value={"saved":True,"activate":True,"ready":True}),
+              patch.object(relay, "post", side_effect=[{"saved":True,"activate":True,"ready":True},{"updates":[]}]),
               patch.object(relay.requests, "post") as hook):
             hook.return_value.status_code = 200
             hook.return_value.json.return_value = {"ready":True}
