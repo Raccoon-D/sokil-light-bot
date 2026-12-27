@@ -405,6 +405,17 @@ class SubscriberTests(unittest.TestCase):
             self.assertFalse(api.call_args_list[1].kwargs["drop_pending_updates"])
             self.assertIsNone(relay.read_inbox("fake", 8))
 
+    def test_empty_filter_cannot_cancel_or_replace_an_existing_schedule(self):
+        BOT.ensure_subscriber_state()
+        key = BOT.location_id("Сокіл", "Молодіжна")
+        BOT.save_location_signature(key, "2026-12-27|4.1|14:30-18:00")
+        with (patch.object(BOT, "fetch_site_data", new=AsyncMock(return_value=(None,date(2026,12,27)))),
+              patch.object(BOT, "broadcast_to_subscribers", new=AsyncMock()) as send):
+            result = asyncio.run(BOT.check_location("Сокіл", "Молодіжна", [111222333]))
+            self.assertIn("у фільтрі",result)
+            self.assertEqual(BOT.previous_schedule(BOT.load_state(),key),"2026-12-27|4.1|14:30-18:00")
+            send.assert_not_awaited()
+
     def test_relay_only_syncs_public_fields_and_ignores_unconfirmed_intervals(self):
         with patch.object(BOT, "RELAY_RUN", True), patch.object(BOT, "PUBLIC_ROWS", {}):
             BOT.record_public(date(2026,12,27), {"4.1":["14:30-18:00"], "1.1":[""], "2.1":["?"]},
