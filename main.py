@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 import profiles
+import relay
 from io import BytesIO
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
@@ -43,6 +44,9 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 SHARED_DEDUPE_KEY = os.getenv("SHARED_DEDUPE_KEY", "").strip()
 SYNC_STATE = os.getenv("BOT_SYNC_STATE") == "1"
 RUN_ONCE = os.getenv("RUN_ONCE", "0").strip().lower() in {"1", "true", "yes"}
+RELAY_RUN = RUN_ONCE and SYNC_STATE and os.getenv("GITHUB_ACTIONS") == "true" and bool(BOT_TOKEN)
+PUBLIC_ROWS = {}
+REFRESH_PUBLIC = False
 CHECK_EVERY_SECONDS = int(os.getenv("CHECK_EVERY_SECONDS", "300"))
 REMINDER_MINUTES = 30
 
@@ -343,6 +347,8 @@ def set_subscriber_location(chat_id, town, street, queue):
         data.setdefault("choice_versions", {})[key] = os.urandom(16).hex()
         for field in ("deliveries", "reminders_sent", "last_check"):
             data[field].pop(key, None)
+    if changed or not data["deliveries"].get(key, {}).get("text_sent"):
+        # Re-selecting an undelivered schedule is also an explicit retry.
         data.setdefault("pending_choices", {})[key] = True
     save_subscriber_state(data)
     return changed
@@ -535,6 +541,10 @@ def telegram_send_photo(chat_id, photo_path, caption=""):
 
 
 def telegram_get_updates(offset, timeout=25):
+    if RELAY_RUN:
+        batch = relay.read_inbox(BOT_TOKEN, offset)
+        if batch is not None:
+            return batch
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
     r = requests.get(
         url,
@@ -578,7 +588,11 @@ def delivery_pending(state, chat_id):
 
 
 def needs_check(state, chat_id):
-    return str(chat_id) in state.get("pending_choices", {}) or delivery_pending(state, chat_id)
+    key = str(chat_id)
+    if delivery_pending(state, chat_id):
+        return True
+    pending = state.get("pending_choices", {}).get(key)
+    return pending is True or pending == "retry"
 
 
 def has_pending_checks():
@@ -788,9 +802,13 @@ async def handle_private(chat_id, message):
 
     async def choose(target):
         changed = set_subscriber_location(chat_id, **target)
+        if message.get("_quick_reply") and RELAY_RUN:
+            # Telegram already returned a quick preview. Still send the verified
+            # personal card after the address search.
+            return
         title = "✅ Вибір збережено" if changed else "✅ Цей графік уже вибрано"
-        if not changed and delivery_pending(state, chat_id):
-            title = "⏳ Доставку не підтверджено. Перевірю графік повторно."
+        if not changed and not state["deliveries"].get(key, {}).get("text_sent"):
+            title = "⏳ Вибір збережено. Перевірю графік повторно."
         await reply(f"{title}\n{profiles.describe(target)}\nСповіщення приходитимуть у цей чат.")
 
     target = profiles.parse_choice(message)
@@ -808,7 +826,11 @@ async def handle_private(chat_id, message):
     elif cmd in {"/status", "/menu", "/start", "/subscribe", "/help"}:
         stamp = state["last_check"].get(key)
         details = profiles.describe(loc)
-        if loc and delivery_pending(state, chat_id):
+        if loc and cmd == "/status" and not state["deliveries"].get(key, {}).get("text_sent"):
+            state.setdefault("pending_choices", {})[key] = True
+            save_subscriber_state(state)
+            details += "\n⏳ Перевірю графік під час цього запуску."
+        elif loc and delivery_pending(state, chat_id):
             details += "\n⏳ Доставку не підтверджено. Повторю під час наступної перевірки."
         elif loc and stamp:
             details += f"\n🕒 {stamp}"
@@ -900,18 +922,20 @@ async def process_telegram_updates_once(timeout=25):
     offset = state["last_update_id"] + 1
     updates = await asyncio.to_thread(telegram_get_updates, offset, timeout)
     for update in updates:
+        update_id = update.get("update_id")
+        if not isinstance(update_id, int) or update_id < offset:
+            continue
         try:
             await handle_telegram_update(update)
         except Exception as e:
             # Requests exceptions can contain the full Telegram API URL, including the bot token.
             logging.warning("Помилка обробки команди Telegram (%s).", type(e).__name__)
-        update_id = update.get("update_id")
-        if update_id is not None:
-            set_last_update_id(update_id)
+        set_last_update_id(update_id)
+        offset = update_id + 1
     return len(updates)
 
 
-async def poll_before_check():
+async def poll_before_check(wait_for_setup=True):
     timeout = 0
     deadline = None
     while True:
@@ -922,6 +946,8 @@ async def poll_before_check():
             return
         if SYNC_STATE:
             publish()
+        if not wait_for_setup or (RELAY_RUN and relay.webhook_active):
+            return
         if count == 100:
             timeout = 0
             continue
@@ -1224,7 +1250,34 @@ async def launch_browser_context(kwargs, proxy_cfg):
         return browser, await browser.__aenter__()
 
 
+def record_public(day, groups, stamp):
+    """Only dated queue intervals enter the public preview cache."""
+    if not RELAY_RUN or not re.fullmatch(r"\d\d[.\-]\d\d[.\-]\d{4} \d\d:\d\d", stamp):
+        return
+    for queue, lines in groups.items():
+        try:
+            events = selected_events(day, lines)
+        except ValueError:
+            continue
+        if queue not in profiles.QUEUES or not events:
+            continue
+        PUBLIC_ROWS[day, queue] = {
+            "date": day.isoformat(), "queue": queue, "stamp": stamp,
+            "times": [[f"{start:%H:%M}", end_label(start, end)] for start, end in events],
+        }
+
+
+async def refresh_queues(page, day):
+    for street in dict.fromkeys(profiles.QUEUE_STREETS.values()):
+        if all((day, q) in PUBLIC_ROWS for q, s in profiles.QUEUE_STREETS.items() if s == street):
+            continue
+        text = await fetch_address_schedule_for_date(page, day, "Луцьк", street)
+        if text:
+            record_public(day, profiles.rows(text, "Луцьк", street, day), extract_update_stamp(text))
+
+
 async def fetch_site_data(town_name=None, street_name=None, *, personal=False):
+    global REFRESH_PUBLIC
     town_name = town_name or TOWN_NAME
     street_name = street_name or STREET_NAME
     today = datetime.now(TZ).date()
@@ -1292,6 +1345,7 @@ async def fetch_site_data(town_name=None, street_name=None, *, personal=False):
         # and the "Оновлено" timestamp can legitimately refer to another day.
         schedule_date = selected_schedule_date or today
         rows = profiles.rows(full_text, town_name, street_name, schedule_date)
+        record_public(schedule_date, rows, extract_update_stamp(full_text))
         if not rows and schedule_date == today:
             tomorrow_rows = profiles.rows(full_text, town_name, street_name, tomorrow)
             if tomorrow_rows:
@@ -1307,6 +1361,7 @@ async def fetch_site_data(town_name=None, street_name=None, *, personal=False):
                     future_rows = profiles.rows(future or "", town_name, street_name, tomorrow)
                     if future_rows:
                         days.append((tomorrow, future_rows, extract_update_stamp(future)))
+                        record_public(tomorrow, future_rows, extract_update_stamp(future))
             return days
 
         now = datetime.now(TZ)
@@ -1320,10 +1375,19 @@ async def fetch_site_data(town_name=None, street_name=None, *, personal=False):
                 future_rows = profiles.rows(future or "", town_name, street_name, tomorrow)
                 if len(future_rows) == 1:
                     full_text, schedule_date, rows = future, tomorrow, future_rows
+                    record_public(tomorrow, future_rows, extract_update_stamp(future))
 
         if not rows:
             return "", schedule_date
     finally:
+        if REFRESH_PUBLIC and PUBLIC_ROWS:
+            REFRESH_PUBLIC = False
+            try:
+                await asyncio.wait_for(refresh_queues(page, today), timeout=75)
+                if any(d == tomorrow for d, q in PUBLIC_ROWS):
+                    await asyncio.wait_for(refresh_queues(page, tomorrow), timeout=75)
+            except Exception as exc:
+                logging.warning("Часткове оновлення швидких відповідей (%s).", type(exc).__name__)
         try:
             await browser.__aexit__(None, None, None)
         except Exception:
@@ -1484,7 +1548,7 @@ def subscriber_route(chat_id, data):
 async def choice_notice(recipients, message):
     data = load_subscriber_state()
     for chat_id in recipients:
-        if str(chat_id) in data.get("pending_choices", {}):
+        if data.get("pending_choices", {}).get(str(chat_id)) is True:
             await _reply_to_user(chat_id, message, with_menu=True)
 
 
@@ -1636,24 +1700,34 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
                              route=route, schedule_signature=signature)
 
 
-async def check_once(pending_only=False):
+async def check_once(pending_only=False, only_chats=None):
+    global REFRESH_PUBLIC
     state = load_subscriber_state()
     groups, cache = {}, {}
-    for chat_id in state["subscribers"]:
+    # New choices should not wait behind every unchanged subscription.
+    for chat_id in sorted(state["subscribers"], key=lambda cid: not needs_check(state, cid)):
+        if only_chats is not None and chat_id not in only_chats:
+            continue
         route = subscriber_route(chat_id, state)
         if not route:
             continue
         if pending_only and not needs_check(state, chat_id):
             continue
         groups.setdefault(route, []).append(chat_id)
+    logging.info("Груп для перевірки: %s. Очікують на графік: %s.", len(groups),
+                 sum(needs_check(state, cid) for group in groups.values() for cid in group))
+    refresh_due = RELAY_RUN and not pending_only
     for route, recipients in groups.items():
         town, street, queue = route
+        if refresh_due and (route == next(reversed(groups)) or not any(needs_check(state, cid) for cid in recipients)):
+            REFRESH_PUBLIC, refresh_due = True, False
         try:
             result = await check_location(town, street, recipients, queue, cache) or "перевірка виконана"
         except Exception as e:
             logging.error("Не вдалося перевірити графік (%s).", type(e).__name__)
             result = "помилка перевірки"
             await choice_notice(recipients, "Не вдалося отримати графік. Вибір збережено, повторю під час наступної перевірки.")
+        logging.info("Результат перевірки групи: %s.", result)
         data = load_subscriber_state()
         stamp = datetime.now(TZ).strftime("%d.%m.%Y %H:%M") + " · "
         for chat_id in recipients:
@@ -1666,10 +1740,35 @@ async def check_once(pending_only=False):
                     logging.warning("Графік залишився в черзі повторної доставки.")
                 else:
                     data["last_check"][key] = stamp + result
-                data.setdefault("pending_choices", {}).pop(key, None)
+                pending = data.setdefault("pending_choices", {})
+                if key in pending and result in {"помилка перевірки", "джерело недоступне", "немає даних"}:
+                    # One priority retry, then normal scheduled checks. Do not repeat the notice.
+                    pending[key] = "retry" if pending[key] is True else "scheduled"
+                else:
+                    pending.pop(key, None)
         save_subscriber_state(data)
         if SYNC_STATE:
             publish()
+
+
+async def run_action_checks(pending_only):
+    """Pick up choices made during browser setup and during a long check."""
+    await poll_before_check(wait_for_setup=False)
+    await check_once(pending_only=pending_only)
+    # One bounded catch-up pass. Never restart unchanged routes or retry
+    # unsuccessful lookups repeatedly within the same Actions run.
+    await poll_before_check(wait_for_setup=False)
+    state = load_subscriber_state()
+    late = {cid for cid in state["subscribers"]
+            if state.get("pending_choices", {}).get(str(cid)) is True}
+    if late:
+        logging.info("Нових виборів під час перевірки: %s.", len(late))
+        await check_once(pending_only=True, only_chats=late)
+    if RELAY_RUN:
+        try:
+            await asyncio.to_thread(relay.sync, BOT_TOKEN, list(PUBLIC_ROWS.values()))
+        except Exception as exc:
+            logging.warning("Швидкі відповіді не оновлено (%s).", type(exc).__name__)
 
 
 async def schedule_check_loop():
@@ -1706,8 +1805,8 @@ async def main():
                     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                         print(f"pending={int(pending)}", file=output)
                 return
-            if stage == "pending":
-                await check_once(pending_only=True)
+            if stage in {"pending", "full"}:
+                await run_action_checks(pending_only=stage == "pending" or not await begin_check())
                 return
             if not await begin_check():
                 if has_pending_checks():
