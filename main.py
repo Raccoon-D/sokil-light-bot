@@ -1611,6 +1611,10 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
     route = (town_name, street_name, current_queue)
     upcoming = upcoming_events(events, now)
     logging.info("events_count=%s | future_events_count=%s", len(events), len(upcoming))
+    # A private change or /stop can arrive while the address form is loading.
+    # Apply those updates before the final recipient filter, including reminders.
+    if RELAY_RUN and relay.webhook_active:
+        await poll_before_check(wait_for_setup=False)
     current = load_subscriber_state()
     recipient_ids = [cid for cid in recipient_ids if cid in current["subscribers"]
                      and subscriber_route(cid, current) == (town_name, street_name, selected_queue)]
