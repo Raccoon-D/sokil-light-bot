@@ -87,8 +87,32 @@ def sync(token, rows):
                           json={"probe": True}, timeout=10, allow_redirects=False)
     if probe.status_code != 200 or probe.json().get("ready") is not True:
         raise RuntimeError("Webhook not ready")
+    if not isinstance(post(token, "inbox", {"offset": 1}).get("updates"), list):
+        raise RuntimeError("Webhook inbox not ready")
     telegram(token, "setWebhook", url=HOOK, secret_token=credential(token, "telegram"),
              max_connections=1, allowed_updates=["message", "callback_query"], drop_pending_updates=False)
     if telegram(token, "getWebhookInfo").get("url") != HOOK:
         raise RuntimeError("Webhook not confirmed")
     logging.info("Telegram підтвердив увімкнення швидких відповідей.")
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    secret = os.environ["TELEGRAM_BOT_TOKEN"]
+    if not secret:
+        raise SystemExit("Missing bot credential")
+    status = telegram(secret, "getWebhookInfo")
+    if status.get("url") not in ("", HOOK):
+        raise SystemExit("Unexpected Telegram webhook, no changes made")
+    if disabled():
+        if status.get("url"):
+            telegram(secret, "deleteWebhook", drop_pending_updates=False)
+        logging.info("Telegram polling enabled")
+    elif os.getenv("RELAY_PREFLIGHT") == "1":
+        logging.info("Public relay fingerprints v1 %s %s", fingerprint(secret,"worker"), fingerprint(secret,"telegram"))
+        logging.info("Instant webhook active=%s", status.get("url") == HOOK)
+    else:
+        sync(secret, [])
+        status = telegram(secret, "getWebhookInfo")
+        logging.info("Instant webhook active=%s, pending=%s, error_at=%s",
+                     status.get("url") == HOOK, status.get("pending_update_count"), status.get("last_error_date"))

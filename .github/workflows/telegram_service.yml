@@ -1,0 +1,32 @@
+name: Telegram service
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'relay.py'
+      - '.github/workflows/telegram_service.yml'
+      - 'bot-relay-off.txt'
+      - 'bot-relay-ready.txt'
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install requests
+      - name: Verify Telegram handoff
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          if [[ ! -f bot-relay-ready.txt ]]; then export RELAY_PREFLIGHT=1; fi
+          python relay.py
