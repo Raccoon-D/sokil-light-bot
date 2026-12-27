@@ -1378,6 +1378,10 @@ async def fetch_site_data(town_name=None, street_name=None, *, personal=False):
                     record_public(tomorrow, future_rows, extract_update_stamp(future))
 
         if not rows:
+            # A completed address filter can legitimately contain no schedule.
+            # Never infer a cancellation from a missing or partial table.
+            if selected_frame is not None and "фільтр:" in full_text.casefold():
+                return None, schedule_date
             return "", schedule_date
     finally:
         if REFRESH_PUBLIC and PUBLIC_ROWS:
@@ -1589,8 +1593,9 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
         current_queue = selected_queue
     else:
         text, schedule_date = await fetch_site_data(town_name, street_name)
-        if not text.strip() or any(k in text for k in ("Триває перевірка безпеки", "Трохи зачекайте",
-                                                       "Cloudflare", "Ray ID:", "Verify you are human")):
+        if text is None:
+            return "у фільтрі немає підтвердженого графіка"
+        if not text.strip():
             return "джерело недоступне"
         now = datetime.now(TZ)
         groups = profiles.rows(text, town_name, street_name, schedule_date)
@@ -1600,6 +1605,9 @@ async def check_location(town_name, street_name, recipient_ids, selected_queue=N
             current_queue, lines = next(iter(groups.items()))
             events = selected_events(schedule_date, lines)
         else:
+            if any(k in text for k in ("Триває перевірка безпеки", "Трохи зачекайте",
+                                       "Cloudflare", "Ray ID:", "Verify you are human")):
+                return "джерело недоступне"
             current_queue = extract_queue_for_address(text, town_name, street_name)
             if current_queue is None:
                 return "чергу не підтверджено"
